@@ -12,7 +12,7 @@ const { runScan } = require('./scan');
 const REGIME_FA = { on: 'صعودی (ریسک‌آن)', neutral: 'خنثی', off: 'ضعیف (ریسک‌آف)' };
 
 // نسخهٔ بات — در لاگ و Summary چاپ می‌شود تا مطمئن شوید آخرین کد روی گیت‌هاب دیپلوی شده است
-const BOT_VERSION = '2.2';
+const BOT_VERSION = '2.3';
 
 // آخرین صرافی موفق از اجرای قبلی (در .state مانده و با cache بازیابی می‌شود)
 // تا مثلاً اگر binance از آی‌پی رانر بلاک است (HTTP 451)، هر بار دوباره اول تلاش نشود.
@@ -47,7 +47,7 @@ function writePreferredProvider(p) {
     L.push(`## 📊 نتیجهٔ اسکن بازار — نسخهٔ بات ${BOT_VERSION}`);
     L.push('');
     if (!result.telegramConfigured) {
-      L.push('> ❌ **تلگرام تنظیم نشده!** دو Secret با نام دقیق `TG_BOT_TOKEN` و `TG_CHAT_ID` را در Settings → Secrets and variables → Actions اضافه کنید و بعد Run workflow بزنید.');
+      L.push('> ❌ **تلگرام تنظیم نشده!** Secret با نام دقیق `TG_BOT_TOKEN` را اضافه کنید (`TG_CHAT_ID` اختیاری است؛ اگر خالی باشد بات آی‌دی را خودش کشف می‌کند — شرط: یک بار به بات /start داده شده باشد). بعد Run workflow بزنید.');
       L.push('');
     }
     L.push(`- **زمان:** ${new Date().toISOString()} — مدت اجرا: **${(result.durationMs / 1000).toFixed(1)} ثانیه**`);

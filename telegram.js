@@ -5,8 +5,16 @@
 const config = require('./config');
 const { fmtPrice, fmtUsd, fmtPct, escapeHtml, SETUP_FA, REGIME_FA } = require('./format');
 
-// آی‌دی چت فعال: از Secret می‌آید؛ اگر اشتباه یا خالی باشد، از getUpdates خودکار کشف می‌شود
-let activeChatId = (config.TG_CHAT_ID || '').trim() || null;
+// چت‌های مقصد: TG_CHAT_ID می‌تواند چند آی‌دی با کاما باشد (مثلاً 111,-222,333)
+// گروه‌ها با عدد منفی؛ اگر Secret خالی باشد، بات آی‌دی‌ها را از getUpdates خودکار کشف می‌کند.
+function parseChatIds(raw) {
+  return String(raw || '')
+    .split(/[,;\s]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+let activeChatIds = parseChatIds(config.TG_CHAT_ID);
 let discoveryTried = false;
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -56,49 +64,64 @@ async function postMessage(chatId, text) {
 async function sendTelegram(text) {
   if (!config.TG_BOT_TOKEN) return { sent: false, reason: 'Secret TG_BOT_TOKEN تنظیم نشده (Settings → Secrets and variables → Actions)' };
 
-  // حالت ۱: آی‌دی چت داریم → ارسال؛ اگر chat not found بود، یک بار خودکار کشف و تلاش مجدد
-  if (activeChatId) {
-    const { res, j } = await postMessage(activeChatId, text);
-    if (res.ok && j.ok) return { sent: true };
+  const notes = [];
+  // حالت الف: Secret آی‌دی ندارد → یک بار از getUpdates کشف کن (ممکن است چند چت باشد)
+  if (!activeChatIds.length && !discoveryTried) {
+    discoveryTried = true;
+    const d = await discoverChatId();
+    if (d.error) return { sent: false, reason: `Secret TG_CHAT_ID تنظیم نشده و کشف خودکار هم ناموفق بود: ${d.error}` };
+    if (!d.candidates.length) {
+      return { sent: false, reason: 'Secret TG_CHAT_ID تنظیم نشده و هیچ چتی اخیراً به بات پیام نداده. اول به بات /start بدهید؛ از این به بعد بات خودش آی‌دی را کشف می‌کند (یا از api.telegram.org/bot<TOKEN>/getUpdates بگیرید)' };
+    }
+    activeChatIds = d.candidates.map(c => c.id);
+    notes.push(`TG_CHAT_ID خودکار کشف شد: ${activeChatIds.join(', ')} — برای پایداری همین مقدار (با کاما) را در Secret TG_CHAT_ID ثبت کنید`);
+  }
+  if (!activeChatIds.length) return { sent: false, reason: 'هیچ آی‌دی چتی برای ارسال نیست — TG_CHAT_ID را در Secrets تنظیم کنید یا خالی بگذارید تا کشف شود' };
+
+  // ارسال به همهٔ چت‌ها؛ نتیجهٔ هر چت جداگانه ثبت می‌شود
+  const perChat = [];
+  for (const chatId of activeChatIds) {
+    const { res, j } = await postMessage(chatId, text);
+    if (res.ok && j.ok) { perChat.push({ chatId, ok: true }); continue; }
     const desc = j.description || ('HTTP ' + res.status);
-    if (/unauthorized/i.test(desc)) return { sent: false, reason: 'توکن بات نامعتبر است (Unauthorized) — TG_BOT_TOKEN را از BotFather چک کنید' };
-    if (/chat not found/i.test(desc) && !discoveryTried) {
+    if (/unauthorized/i.test(desc)) {
+      return { sent: false, reason: 'توکن بات نامعتبر است (Unauthorized) — TG_BOT_TOKEN را از BotFather چک کنید' + (notes.length ? ` | ${notes.join(' | ')}` : '') };
+    }
+    // فقط وقتی تک‌آی‌دی است که کشف خودکار جایگزین کند؛ در حالت چندآی‌دیه لیست کاربر محترم است
+    if (/chat not found/i.test(desc) && !discoveryTried && activeChatIds.length === 1) {
       discoveryTried = true;
       const d = await discoverChatId();
-      if (d.error) return { sent: false, reason: `تلگرام: ${desc} | کشف خودکار آی‌دی هم ناموفق بود: ${d.error}` };
-      if (!d.candidates.length) {
-        return { sent: false, reason: `تلگرام: ${desc} — راه‌حل: اول در تلگرام به بات یک پیام بدهید (مثلاً /start)، بعد TG_CHAT_ID درست را از آدرس api.telegram.org/bot<TOKEN>/getUpdates بردارید و در Secrets جایگزین کنید` };
+      if (d.candidates && d.candidates.length) {
+        activeChatIds = d.candidates.map(c => c.id);
+        notes.push(`TG_CHAT_ID قبلی نامعتبر بود؛ خودکار کشف شد: ${activeChatIds.join(', ')} — این مقدار را در Secret TG_CHAT_ID ثبت کنید`);
+        for (const cid of activeChatIds) {
+          const r2 = await postMessage(cid, text);
+          perChat.push({ chatId: cid, ok: r2.res.ok && r2.j.ok, reason: r2.res.ok && r2.j.ok ? undefined : (r2.j.description || 'HTTP ' + r2.res.status) });
+        }
+        break;
       }
-      const pick = d.candidates.find(c => c.type === 'private') || d.candidates[0];
-      activeChatId = pick.id;
-      const note = `TG_CHAT_ID خودکار کشف شد: ${activeChatId} (${pick.type}) — برای پایداری، همین عدد را در Secret TG_CHAT_ID هم ثبت کنید`;
-      const r2 = await postMessage(activeChatId, text);
-      if (r2.res.ok && r2.j.ok) return { sent: true, note };
-      return { sent: false, reason: `تلگرام: ${r2.j.description || ('HTTP ' + r2.res.status)}`, note };
+      perChat.push({ chatId, ok: false, reason: `${desc} — راه‌حل: به بات یک بار پیام بدهید (/start) و آی‌دی درست را از api.telegram.org/bot<TOKEN>/getUpdates بردارید` });
+      continue;
     }
     if (res.status === 429) {
       const ra = Number(j.parameters && j.parameters.retry_after) || 3;
       await sleep(Math.min(ra * 1000, 8000));
-      const r2 = await postMessage(activeChatId, text);
-      if (r2.res.ok && r2.j.ok) return { sent: true };
-      return { sent: false, reason: `تلگرام: ${r2.j.description || ('HTTP ' + r2.res.status)}` };
+      const r2 = await postMessage(chatId, text);
+      perChat.push({ chatId, ok: r2.res.ok && r2.j.ok, reason: r2.res.ok && r2.j.ok ? undefined : (r2.j.description || 'HTTP ' + r2.res.status) });
+      continue;
     }
-    return { sent: false, reason: `تلگرام: ${desc}` };
+    perChat.push({ chatId, ok: false, reason: desc });
   }
 
-  // حالت ۲: آی‌دی چت نداریم → کشف خودکار از getUpdates
-  discoveryTried = true;
-  const d = await discoverChatId();
-  if (d.error) return { sent: false, reason: `Secret TG_CHAT_ID تنظیم نشده و کشف خودکار هم ناموفق بود: ${d.error}` };
-  if (!d.candidates.length) {
-    return { sent: false, reason: 'Secret TG_CHAT_ID تنظیم نشده و هیچ چتی اخیراً به بات پیام نداده. اول به بات /start بدهید؛ از این به بعد بات خودش آی‌دی را کشف می‌کند (یا از api.telegram.org/bot<TOKEN>/getUpdates بگیرید)' };
+  const okCount = perChat.filter(p => p.ok).length;
+  const fails = perChat.filter(p => !p.ok);
+  const out = { sent: okCount > 0 };
+  if (notes.length) out.note = notes.join(' | ');
+  if (fails.length) {
+    const f = fails.map(x => `${x.chatId} (${x.reason})`).join(' | ');
+    out.reason = out.sent ? `به ${okCount} از ${perChat.length} چت ارسال شد؛ ناموفق: ${f}` : f;
   }
-  const pick = d.candidates.find(c => c.type === 'private') || d.candidates[0];
-  activeChatId = pick.id;
-  const note = `TG_CHAT_ID خودکار کشف شد: ${activeChatId} (${pick.type}) — برای پایداری، همین عدد را در Secret TG_CHAT_ID هم ثبت کنید`;
-  const { res, j } = await postMessage(activeChatId, text);
-  if (res.ok && j.ok) return { sent: true, note };
-  return { sent: false, reason: `تلگرام: ${j.description || ('HTTP ' + res.status)}`, note };
+  return out;
 }
 
 // ---------- پیام سیگنال خرید ----------
@@ -195,4 +218,4 @@ function buildNoResultMessage(result, ctx, nearList, topList) {
   return lines.join('\n');
 }
 
-module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage, parseChatCandidates, discoverChatId };
+module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage, parseChatCandidates, parseChatIds, discoverChatId };

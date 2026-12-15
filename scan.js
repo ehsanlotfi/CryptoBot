@@ -23,7 +23,7 @@ async function runScan(opts = {}) {
     durationMs: 0, provider: null, topN: 0, matchedPairs: 0,
     analyzed: 0, candidates: [], signals: [], near: [],
     sent: 0, skippedDup: 0, errors: [], stateBackend: state.backend(),
-    telegramConfigured: !!(config.TG_BOT_TOKEN && config.TG_CHAT_ID),
+    telegramConfigured: !!config.TG_BOT_TOKEN, // TG_CHAT_ID می‌تواند خالی باشد؛ بات خودش کشفش می‌کند
     messages: [],
   };
 
@@ -109,6 +109,7 @@ async function runScan(opts = {}) {
         const msg = tg.buildSignalMessage(sig);
         const r = await tg.sendTelegram(msg);
         if (r.note) log(r.note);
+        if (r.sent && r.reason) log(r.reason); // ارسال جزئی: بعضی چت‌ها ناموفق
         result.messages.push({ symbol: sig.symbol, ok: r.sent, reason: r.reason, text: msg });
         if (r.sent) { result.sent++; log(`ارسال شد: ${sig.symbol} (${sig.score})`); }
         else log(`ارسال ناموفق: ${sig.symbol} — ${r.reason}`);
@@ -120,6 +121,7 @@ async function runScan(opts = {}) {
           const msg = tg.buildNoResultMessage(result, ctx, nearAll, analyzed.slice(0, 3));
           const r = await tg.sendTelegram(msg);
           if (r.note) log(r.note);
+          if (r.sent && r.reason) log(r.reason); // ارسال جزئی: بعضی چت‌ها ناموفق
           result.messages.push({ symbol: '_noresult_', ok: r.sent, reason: r.reason, text: msg });
           if (r.sent) result.sent++;
         } else {
@@ -132,6 +134,7 @@ async function runScan(opts = {}) {
               const msg = tg.buildNearMessage(nearList, ctx);
               const r = await tg.sendTelegram(msg);
               if (r.note) log(r.note);
+              if (r.sent && r.reason) log(r.reason);
               result.messages.push({ symbol: '_near_', ok: r.sent, reason: r.reason, text: msg });
               if (r.sent) result.sent++;
             } else {
@@ -145,6 +148,7 @@ async function runScan(opts = {}) {
               const msg = tg.buildStatusMessage(result);
               const r = await tg.sendTelegram(msg);
               if (r.note) log(r.note);
+              if (r.sent && r.reason) log(r.reason);
               result.messages.push({ symbol: '_status_', ok: r.sent, reason: r.reason, text: msg });
               if (r.sent) result.sent++;
             }

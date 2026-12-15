@@ -16,6 +16,7 @@ function bool(name, def) {
 const config = {
   // تلگرام
   TG_BOT_TOKEN: process.env.TG_BOT_TOKEN || '',
+  // چند آی‌دی با کاما: 123456789,-1001234567890 — گروه‌ها با عدد منفی؛ خالی = کشف خودکار
   TG_CHAT_ID: process.env.TG_CHAT_ID || '',
 
   // امنیت

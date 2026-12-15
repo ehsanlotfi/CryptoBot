@@ -12,7 +12,11 @@ const { runScan } = require('./scan');
 const REGIME_FA = { on: 'صعودی (ریسک‌آن)', neutral: 'خنثی', off: 'ضعیف (ریسک‌آف)' };
 
 // نسخهٔ بات — در لاگ و Summary چاپ می‌شود تا مطمئن شوید آخرین کد روی گیت‌هاب دیپلوی شده است
-const BOT_VERSION = '2.3';
+const BOT_VERSION = '2.4';
+
+// نوع تریگر این اجرا — از scan.yml با env RUN_EVENT می‌آید (schedule یا workflow_dispatch)
+// برای عیب‌یابی: اگر در اجراهای بعدی «نوع اجرا» فقط «دستی» باشد یعنی cron هنوز نریخته است
+const EVENT_FA = { schedule: 'زمان‌بندی‌شده (cron)', workflow_dispatch: 'دستی (Run workflow)', push: 'push' };
 
 // آخرین صرافی موفق از اجرای قبلی (در .state مانده و با cache بازیابی می‌شود)
 // تا مثلاً اگر binance از آی‌پی رانر بلاک است (HTTP 451)، هر بار دوباره اول تلاش نشود.
@@ -30,7 +34,8 @@ function writePreferredProvider(p) {
 }
 
 (async () => {
-  console.log(`[bot] نسخهٔ بات: ${BOT_VERSION}`);
+  const runEvent = EVENT_FA[process.env.RUN_EVENT] || process.env.RUN_EVENT || 'نامشخص';
+  console.log(`[bot] نسخهٔ بات: ${BOT_VERSION} | نوع اجرا: ${runEvent}`);
   state.load();
   const preferred = readPreferredProvider();
   if (preferred) console.log('[bot] صرافی ترجیحی از اجرای قبلی:', preferred);
@@ -50,7 +55,7 @@ function writePreferredProvider(p) {
       L.push('> ❌ **تلگرام تنظیم نشده!** Secret با نام دقیق `TG_BOT_TOKEN` را اضافه کنید (`TG_CHAT_ID` اختیاری است؛ اگر خالی باشد بات آی‌دی را خودش کشف می‌کند — شرط: یک بار به بات /start داده شده باشد). بعد Run workflow بزنید.');
       L.push('');
     }
-    L.push(`- **زمان:** ${new Date().toISOString()} — مدت اجرا: **${(result.durationMs / 1000).toFixed(1)} ثانیه**`);
+    L.push(`- **زمان:** ${new Date().toISOString()} — مدت اجرا: **${(result.durationMs / 1000).toFixed(1)} ثانیه** | نوع اجرا: **${runEvent}**`);
     L.push(`- **صرافی داده:** ${result.provider || '—'} | ارزهای برتر: **${result.topN}** | تحلیل عمیق: **${result.analyzed}**`);
     L.push(`- **وضعیت بازار (BTC):** ${REGIME_FA[result.regime] || result.regime || '—'}${result.fng ? ` | ترس‌و‌طمع: **${result.fng.value}** (${result.fng.label})` : ''}`);
     L.push('');

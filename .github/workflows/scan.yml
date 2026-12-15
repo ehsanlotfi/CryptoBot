@@ -4,7 +4,8 @@ name: crypto-scan
 
 on:
   schedule:
-    - cron: '*/5 * * * *'   # کوچک‌ترین فاصلهٔ مجاز گیت‌هاب (تأخیر چند دقیقه‌ای طبیعی است)
+    # هر ۵ دقیقه، با ۲ دقیقه فاصله از ابتدای ساعت — طبق مستندات گیت‌هاب ابتدای ساعت بیشترین بار و تأخیر را دارد
+    - cron: '2-59/5 * * * *'
   workflow_dispatch: {}      # دکمهٔ «اجرای دستی» در تب Actions برای تست
 
 concurrency:
@@ -21,10 +22,10 @@ jobs:
       - name: دریافت کد
         uses: actions/checkout@v4
 
-      - name: نصب Node.js 20
+      - name: نصب Node.js (آخرین LTS — خودکار)
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: 'lts/*'   # الان Node 26 (Lithium)؛ با خروج LTS بعدی خودکار ارتقا می‌یابد
 
       - name: بازیابی state بین اجراها (جلوگیری از ارسال تکراری سیگنال)
         uses: actions/cache@v4
@@ -38,6 +39,7 @@ jobs:
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          RUN_EVENT: ${{ github.event_name }}   # عیب‌یابی: schedule = اجرای زمان‌بندی‌شده، workflow_dispatch = دستی
           # ---- تنظیمات اختیاری (در صورت نیاز مقدار را عوض کنید) ----
           SIGNAL_THRESHOLD: '70'          # حداقل امتیاز سیگنال خرید (از 100)
           NEAR_THRESHOLD: '60'            # حداقل امتیاز «نزدیک به سیگنال»

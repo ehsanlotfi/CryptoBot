@@ -6,7 +6,7 @@ const config = require('./config');
 const { fmtPrice, fmtUsd, fmtPct, escapeHtml, SETUP_FA, REGIME_FA } = require('./format');
 
 async function sendTelegram(text) {
-  if (!config.TG_BOT_TOKEN || !config.TG_CHAT_ID) return { sent: false, reason: 'تلگرام تنظیم نشده (dry-run)' };
+  if (!config.TG_BOT_TOKEN || !config.TG_CHAT_ID) return { sent: false, reason: 'Secrets تلگرام تنظیم نشده (TG_BOT_TOKEN / TG_CHAT_ID در Settings → Secrets)' };
   const url = `https://api.telegram.org/bot${config.TG_BOT_TOKEN}/sendMessage`;
   try {
     const res = await fetch(url, {

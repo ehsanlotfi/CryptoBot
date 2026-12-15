@@ -5,27 +5,100 @@
 const config = require('./config');
 const { fmtPrice, fmtUsd, fmtPct, escapeHtml, SETUP_FA, REGIME_FA } = require('./format');
 
-async function sendTelegram(text) {
-  if (!config.TG_BOT_TOKEN || !config.TG_CHAT_ID) return { sent: false, reason: 'Secrets تلگرام تنظیم نشده (TG_BOT_TOKEN / TG_CHAT_ID در Settings → Secrets)' };
-  const url = `https://api.telegram.org/bot${config.TG_BOT_TOKEN}/sendMessage`;
+// آی‌دی چت فعال: از Secret می‌آید؛ اگر اشتباه یا خالی باشد، از getUpdates خودکار کشف می‌شود
+let activeChatId = (config.TG_CHAT_ID || '').trim() || null;
+let discoveryTried = false;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// استخراج چت‌هایی که اخیراً به بات پیام داده‌اند (تابع خالص — قابل تست)
+function parseChatCandidates(json) {
+  const byId = new Map();
+  const upd = (json && Array.isArray(json.result)) ? json.result : [];
+  for (const u of upd) {
+    const chat = (u.message || u.edited_message || u.channel_post || u.my_chat_member || {}).chat;
+    if (!chat || !Number.isFinite(chat.id)) continue;
+    if (!['private', 'group', 'supergroup'].includes(chat.type)) continue;
+    if (!byId.has(chat.id)) byId.set(chat.id, chat.type);
+  }
+  return [...byId.entries()].map(([id, type]) => ({ id, type }));
+}
+
+// کشف آی‌دی چت از getUpdates — شرط: یک بار به بات پیام داده شده باشد
+async function discoverChatId() {
   try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: config.TG_CHAT_ID,
-        text,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-      }),
+    const res = await fetch(`https://api.telegram.org/bot${config.TG_BOT_TOKEN}/getUpdates?limit=100`, {
       signal: AbortSignal.timeout(10000),
     });
     const j = await res.json().catch(() => ({}));
-    if (!res.ok || !j.ok) return { sent: false, reason: `تلگرام: ${j.description || ('HTTP ' + res.status)}` };
-    return { sent: true };
+    if (!res.ok || !j.ok) return { error: j.description || ('HTTP ' + res.status) };
+    return { candidates: parseChatCandidates(j) };
   } catch (e) {
-    return { sent: false, reason: `تلگرام: ${e.message}` };
+    return { error: e.message };
   }
+}
+
+async function postMessage(chatId, text) {
+  const res = await fetch(`https://api.telegram.org/bot${config.TG_BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  const j = await res.json().catch(() => ({}));
+  return { res, j };
+}
+
+async function sendTelegram(text) {
+  if (!config.TG_BOT_TOKEN) return { sent: false, reason: 'Secret TG_BOT_TOKEN تنظیم نشده (Settings → Secrets and variables → Actions)' };
+
+  // حالت ۱: آی‌دی چت داریم → ارسال؛ اگر chat not found بود، یک بار خودکار کشف و تلاش مجدد
+  if (activeChatId) {
+    const { res, j } = await postMessage(activeChatId, text);
+    if (res.ok && j.ok) return { sent: true };
+    const desc = j.description || ('HTTP ' + res.status);
+    if (/unauthorized/i.test(desc)) return { sent: false, reason: 'توکن بات نامعتبر است (Unauthorized) — TG_BOT_TOKEN را از BotFather چک کنید' };
+    if (/chat not found/i.test(desc) && !discoveryTried) {
+      discoveryTried = true;
+      const d = await discoverChatId();
+      if (d.error) return { sent: false, reason: `تلگرام: ${desc} | کشف خودکار آی‌دی هم ناموفق بود: ${d.error}` };
+      if (!d.candidates.length) {
+        return { sent: false, reason: `تلگرام: ${desc} — راه‌حل: اول در تلگرام به بات یک پیام بدهید (مثلاً /start)، بعد TG_CHAT_ID درست را از آدرس api.telegram.org/bot<TOKEN>/getUpdates بردارید و در Secrets جایگزین کنید` };
+      }
+      const pick = d.candidates.find(c => c.type === 'private') || d.candidates[0];
+      activeChatId = pick.id;
+      const note = `TG_CHAT_ID خودکار کشف شد: ${activeChatId} (${pick.type}) — برای پایداری، همین عدد را در Secret TG_CHAT_ID هم ثبت کنید`;
+      const r2 = await postMessage(activeChatId, text);
+      if (r2.res.ok && r2.j.ok) return { sent: true, note };
+      return { sent: false, reason: `تلگرام: ${r2.j.description || ('HTTP ' + r2.res.status)}`, note };
+    }
+    if (res.status === 429) {
+      const ra = Number(j.parameters && j.parameters.retry_after) || 3;
+      await sleep(Math.min(ra * 1000, 8000));
+      const r2 = await postMessage(activeChatId, text);
+      if (r2.res.ok && r2.j.ok) return { sent: true };
+      return { sent: false, reason: `تلگرام: ${r2.j.description || ('HTTP ' + r2.res.status)}` };
+    }
+    return { sent: false, reason: `تلگرام: ${desc}` };
+  }
+
+  // حالت ۲: آی‌دی چت نداریم → کشف خودکار از getUpdates
+  discoveryTried = true;
+  const d = await discoverChatId();
+  if (d.error) return { sent: false, reason: `Secret TG_CHAT_ID تنظیم نشده و کشف خودکار هم ناموفق بود: ${d.error}` };
+  if (!d.candidates.length) {
+    return { sent: false, reason: 'Secret TG_CHAT_ID تنظیم نشده و هیچ چتی اخیراً به بات پیام نداده. اول به بات /start بدهید؛ از این به بعد بات خودش آی‌دی را کشف می‌کند (یا از api.telegram.org/bot<TOKEN>/getUpdates بگیرید)' };
+  }
+  const pick = d.candidates.find(c => c.type === 'private') || d.candidates[0];
+  activeChatId = pick.id;
+  const note = `TG_CHAT_ID خودکار کشف شد: ${activeChatId} (${pick.type}) — برای پایداری، همین عدد را در Secret TG_CHAT_ID هم ثبت کنید`;
+  const { res, j } = await postMessage(activeChatId, text);
+  if (res.ok && j.ok) return { sent: true, note };
+  return { sent: false, reason: `تلگرام: ${j.description || ('HTTP ' + res.status)}`, note };
 }
 
 // ---------- پیام سیگنال خرید ----------
@@ -122,4 +195,4 @@ function buildNoResultMessage(result, ctx, nearList, topList) {
   return lines.join('\n');
 }
 
-module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage };
+module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage, parseChatCandidates, discoverChatId };

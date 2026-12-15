@@ -17,19 +17,32 @@ let memoryDeadProviders = []; // صرافی‌هایی که در همین اجر
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 async function jfetch(url, opts = {}, timeout = config.HTTP_TIMEOUT_MS) {
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeout);
-  try {
-    const res = await fetch(url, {
-      ...opts,
-      signal: ctl.signal,
-      headers: { accept: 'application/json', ...(opts.headers || {}) },
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
+  // تلاش مجدد روی 429/5xx با backoff — رانرهای گیت‌هاب گاهی محدودیت نرخ صرافی‌ها را می‌گیرند
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeout);
+    try {
+      const res = await fetch(url, {
+        ...opts,
+        signal: ctl.signal,
+        headers: { accept: 'application/json', ...(opts.headers || {}) },
+      });
+      if (res.ok) return await res.json();
+      lastErr = new Error(`HTTP ${res.status}`);
+      lastErr.status = res.status;
+      const ra = Number(res.headers.get('retry-after'));
+      if (Number.isFinite(ra) && ra > 0) lastErr.retryAfterMs = Math.min(ra * 1000, 5000);
+    } catch (e) {
+      lastErr = e; // timeout (AbortError) یا خطای شبکه → retryable نیست و فوراً می‌پرد به صرافی بعدی
+    } finally {
+      clearTimeout(timer);
+    }
+    const retryable = lastErr && (lastErr.status === 429 || (lastErr.status >= 500 && lastErr.status < 600));
+    if (!retryable || attempt === 3) throw lastErr;
+    await sleep(lastErr.retryAfterMs || 1200 * attempt);
   }
+  throw lastErr;
 }
 
 // ---------- CoinGecko: ۱۰۰ ارز برتر مارکت‌کپ ----------

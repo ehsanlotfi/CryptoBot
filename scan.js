@@ -108,6 +108,7 @@ async function runScan(opts = {}) {
         if (!fresh) { result.skippedDup++; log(`${sig.symbol}: در cooldown بود، ارسال نشد`); continue; }
         const msg = tg.buildSignalMessage(sig);
         const r = await tg.sendTelegram(msg);
+        if (r.note) log(r.note);
         result.messages.push({ symbol: sig.symbol, ok: r.sent, reason: r.reason, text: msg });
         if (r.sent) { result.sent++; log(`ارسال شد: ${sig.symbol} (${sig.score})`); }
         else log(`ارسال ناموفق: ${sig.symbol} — ${r.reason}`);
@@ -118,6 +119,7 @@ async function runScan(opts = {}) {
           // در هر اجرا پیام «چیزی پیدا نشد» + نزدیک‌ترین‌ها (همیشه پیام بده)
           const msg = tg.buildNoResultMessage(result, ctx, nearAll, analyzed.slice(0, 3));
           const r = await tg.sendTelegram(msg);
+          if (r.note) log(r.note);
           result.messages.push({ symbol: '_noresult_', ok: r.sent, reason: r.reason, text: msg });
           if (r.sent) result.sent++;
         } else {
@@ -129,6 +131,7 @@ async function runScan(opts = {}) {
             if (fresh) {
               const msg = tg.buildNearMessage(nearList, ctx);
               const r = await tg.sendTelegram(msg);
+              if (r.note) log(r.note);
               result.messages.push({ symbol: '_near_', ok: r.sent, reason: r.reason, text: msg });
               if (r.sent) result.sent++;
             } else {
@@ -141,6 +144,7 @@ async function runScan(opts = {}) {
             if (fresh) {
               const msg = tg.buildStatusMessage(result);
               const r = await tg.sendTelegram(msg);
+              if (r.note) log(r.note);
               result.messages.push({ symbol: '_status_', ok: r.sent, reason: r.reason, text: msg });
               if (r.sent) result.sent++;
             }

@@ -43,7 +43,7 @@ const config = {
 
   // شبکه
   HTTP_TIMEOUT_MS: num('HTTP_TIMEOUT_MS', 9000),
-  FETCH_CONCURRENCY: num('FETCH_CONCURRENCY', 6),
+  FETCH_CONCURRENCY: num('FETCH_CONCURRENCY', 4), // کم تا رانر گیت‌هاب محدودیت نرخ (429) صرافی‌ها را نگیرد
 
   // تعداد کندل برای هر تایم‌فریم
   KLINE_15M_LIMIT: num('KLINE_15M_LIMIT', 200),

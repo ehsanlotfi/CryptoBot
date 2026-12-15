@@ -1,0 +1,49 @@
+# اسکن بازار هر ۵ دقیقه و ارسال سیگنال‌های خرید به تلگرام
+# تنظیمات Secrets: TG_BOT_TOKEN و TG_CHAT_ID در Settings → Secrets and variables → Actions
+name: crypto-scan
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'   # کوچک‌ترین فاصلهٔ مجاز گیت‌هاب (تأخیر چند دقیقه‌ای طبیعی است)
+  workflow_dispatch: {}      # دکمهٔ «اجرای دستی» در تب Actions برای تست
+
+concurrency:
+  group: crypto-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - name: دریافت کد
+        uses: actions/checkout@v4
+
+      - name: نصب Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: بازیابی state بین اجراها (جلوگیری از ارسال تکراری سیگنال)
+        uses: actions/cache@v4
+        with:
+          path: .state
+          key: bot-state-${{ github.run_id }}
+          restore-keys: |
+            bot-state-
+
+      - name: اجرای اسکن بازار
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          # ---- تنظیمات اختیاری (در صورت نیاز مقدار را عوض کنید) ----
+          SIGNAL_THRESHOLD: '70'          # حداقل امتیاز سیگنال خرید (از 100)
+          NEAR_THRESHOLD: '60'            # حداقل امتیاز «نزدیک به سیگنال»
+          CANDIDATES_LIMIT: '18'          # چند ارز از ۱۰۰ ارز برتر، تحلیل عمیق شوند
+          MAX_SIGNALS_PER_RUN: '5'        # حداکثر سیگنال در هر اجرا
+          COOLDOWN_HOURS: '4'             # سرد بودن هر ارز بعد از ارسال سیگنال
+          MIN_QUOTE_VOLUME_USD: '3000000' # حداقل حجم روزانه (دلار)
+          STATUS_HEARTBEAT_HOURS: '24'    # پیام وضعیت روزانه وقتی سیگنالی نیست (0 = خاموش)
+        run: node run.js

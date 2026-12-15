@@ -1,0 +1,27 @@
+# گیت‌هاب بعد از ۶۰ روز بدون هیچ commit، workflowهای schedule را خودکار غیرفعال می‌کند.
+# این job هفته‌ای یک بار یک کامیت کوچک می‌گذارد تا مخزن همیشه «فعال» بماند و اسکن هر ۵ دقیقه قطع نشود.
+name: keepalive
+
+on:
+  schedule:
+    - cron: '33 3 * * 1'   # دوشنبه‌ها 03:33 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: دریافت کد
+        uses: actions/checkout@v4
+
+      - name: کامیت هفتگی برای فعال‌ماندن Schedule
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "آخرین keepalive: $(date -u '+%Y-%m-%d %H:%M UTC')" > KEEPALIVE.md
+          git add KEEPALIVE.md
+          git diff --cached --quiet || git commit -m "chore: keepalive 🤖"
+          git push

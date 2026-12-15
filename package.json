@@ -1,0 +1,13 @@
+{
+  "name": "crypto-signal-bot-github",
+  "version": "1.0.0",
+  "private": true,
+  "description": "اسکن هر ۵ دقیقه‌ای بازار کریپتو و ارسال ستاپ‌های خرید به تلگرام — هاست رایگان روی GitHub Actions",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "scan": "node run.js",
+    "test": "node test.js"
+  }
+}

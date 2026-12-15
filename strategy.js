@@ -1,6 +1,7 @@
 'use strict';
 
 // ---------- موتور استراتژی ----------
+// جهت سیگنال‌ها: فقط خرید (Long / اسپات) — هیچ سیگنال فروش یا شرت تولید نمی‌شود.
 // دو مرحله‌ای:
 //   مرحله ۱: پری‌فیلتر ارزان روی کل ۱۰۰ ارز (از تیکرهای 24h)
 //   مرحله ۲: تحلیل عمیق چندعاملی (3 تایم‌فریم) روی کاندیدها + امتیازدهی 0..100
@@ -38,11 +39,22 @@ function isExcluded(coin) {
 // ================= ساخت universe از ۱۰۰ ارز برتر =================
 // coins: خروجی CoinGecko (ممکن است null باشد → حالت جایگزین بر اساس حجم)
 // tickers: تیکرهای نرمال‌شده صرافی
+
+// استخراج نماد پایه از هر قالب جفت‌ارز: BTCUSDT / BTC-USDT / BTC_USDT → BTC
+function pairBase(pair, quote) {
+  if (!pair || !pair.endsWith(quote)) return null;
+  const base = pair.slice(0, pair.length - quote.length);
+  if (!base) return null;
+  return base.replace(/[-_:]/g, '').toUpperCase();
+}
+
 function buildUniverse(coins, tickers) {
+  // نگاشت نماد پایه → تیکر (با پشتیبانی از همهٔ قالب‌های صرافی‌ها)
   const byPair = new Map();
   for (const t of tickers) {
-    if (!t.pair.endsWith(config.QUOTE)) continue;
-    if (!byPair.has(t.pair)) byPair.set(t.pair, t); // اولین (بیشترین حجم از صرافی مرتب‌شده نیست؛ نگه‌دار اول)
+    const base = pairBase(t.pair, config.QUOTE);
+    if (!base) continue;
+    if (!byPair.has(base)) byPair.set(base, t);
   }
   const universe = [];
   const skippedNoPair = [];
@@ -52,23 +64,23 @@ function buildUniverse(coins, tickers) {
       if (isExcluded(c)) continue;
       if (seenSymbol.has(c.symbol)) continue; // نماد تکراری در کوین‌گکو → اولین (بزرگ‌ترین مارکت‌کپ)
       seenSymbol.add(c.symbol);
-      const t = byPair.get(`${c.symbol}${config.QUOTE}`);
+      const t = byPair.get(c.symbol);
       if (!t || !(t.last > 0)) { skippedNoPair.push(c.symbol); continue; }
       universe.push({ symbol: c.symbol, name: c.name, rank: c.rank, mcap: c.mcap, ticker: t });
     }
   } else {
-    // جایگزین: رتبه‌بندی بر اساس حجم معاملات صرافی
-    const seenSymbol = new Set();
-    const sorted = tickers
-      .filter(t => t.pair.endsWith(config.QUOTE) && !t.pair.includes('-') && !t.pair.includes('_'))
-      .sort((a, b) => b.quoteVol - a.quoteVol);
+    // جایگزین: رتبه‌بندی بر اساس حجم معاملات صرافی (برای هر نماد پرحجم‌ترین جفت‌ارز)
+    const bySym = new Map();
+    for (const t of tickers) {
+      const base = pairBase(t.pair, config.QUOTE);
+      if (!base || isExcluded({ symbol: base, id: base })) continue;
+      const cur = bySym.get(base);
+      if (!cur || t.quoteVol > cur.quoteVol) bySym.set(base, t);
+    }
+    const sorted = [...bySym.values()].sort((a, b) => b.quoteVol - a.quoteVol);
     for (const t of sorted) {
-      const sym = t.pair.slice(0, t.pair.length - config.QUOTE.length);
-      if (!sym || isExcluded({ symbol: sym, id: sym })) continue;
-      if (seenSymbol.has(sym)) continue;
-      seenSymbol.add(sym);
-      if (t.quoteVol < config.MIN_QUOTE_VOLUME_USD) continue;
-      universe.push({ symbol: sym, name: sym, rank: null, mcap: null, ticker: t });
+      if (t.quoteVol < config.MIN_QUOTE_VOLUME_USD) break;
+      universe.push({ symbol: pairBase(t.pair, config.QUOTE), name: pairBase(t.pair, config.QUOTE), rank: null, mcap: null, ticker: t });
       if (universe.length >= config.TOP_N) break;
     }
   }

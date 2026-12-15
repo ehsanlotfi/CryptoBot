@@ -96,4 +96,30 @@ function buildStatusMessage(result) {
   return lines.join('\n');
 }
 
-module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage };
+// ---------- پیام «چیزی پیدا نشد» — در حالت ALWAYS_REPORT بعد از هر اسکن بدون سیگنال ----------
+function buildNoResultMessage(result, ctx, nearList, topList) {
+  const lines = [];
+  lines.push('🔍 <b>گزارش اسکن بازار — ستاپ خرید معتبری پیدا نشد</b>');
+  const regimeTxt = ctx && ctx.regime ? (REGIME_FA[ctx.regime] || ctx.regime) : '—';
+  const fngTxt = ctx && ctx.fng ? ` | ترس‌و‌طمع: ${ctx.fng.value} (${ctx.fng.label})` : '';
+  lines.push(`🌐 بازار BTC: ${regimeTxt}${fngTxt}`);
+  lines.push(`📊 صرافی: ${result.provider || '—'} | بررسی شد: ${result.topN} ارز برتر | تحلیل عمیق: ${result.analyzed}`);
+  if (nearList && nearList.length) {
+    lines.push('');
+    lines.push(`👀 <b>نزدیک به سیگنال</b> (امتیاز ${config.NEAR_THRESHOLD}–${config.SIGNAL_THRESHOLD - 1}):`);
+    for (const n of nearList.slice(0, 5)) lines.push(`• <b>${escapeHtml(n.symbol)}</b> — امتیاز ${n.score}/100 — ${SETUP_FA[n.setup] || n.setup}`);
+  } else if (topList && topList.length) {
+    lines.push('');
+    lines.push('📈 بالاترین امتیازها (هنوز زیر آستانه):');
+    for (const s of topList.slice(0, 3)) lines.push(`• <b>${escapeHtml(s.symbol)}</b> — امتیاز ${s.score}/100 — ${SETUP_FA[s.setup] || s.setup}`);
+  }
+  if (result.errors && result.errors.length) {
+    lines.push('');
+    lines.push(`⚠️ ${escapeHtml(result.errors[0])}`);
+  }
+  lines.push('');
+  lines.push('ℹ️ این بات فقط سیگنال خرید (Long) صادر می‌کند؛ این پیام یعنی فعلاً هیچ ستاپ باکیفیتی برای خرید نیست.');
+  return lines.join('\n');
+}
+
+module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage };

@@ -5,15 +5,34 @@
 // خلاصهٔ هر اجرا در صفحهٔ Summary خود run هم نمایش داده می‌شود.
 
 const fs = require('fs');
+const path = require('path');
 const state = require('./state-file');
 const { runScan } = require('./scan');
 
 const REGIME_FA = { on: 'صعودی (ریسک‌آن)', neutral: 'خنثی', off: 'ضعیف (ریسک‌آف)' };
 
+// آخرین صرافی موفق از اجرای قبلی (در .state مانده و با cache بازیابی می‌شود)
+// تا مثلاً اگر binance از آی‌پی رانر بلاک است (HTTP 451)، هر بار دوباره اول تلاش نشود.
+function readPreferredProvider() {
+  try {
+    const p = fs.readFileSync(path.join(__dirname, '.state', 'provider.txt'), 'utf8').trim();
+    return p || null;
+  } catch (e) { return null; }
+}
+function writePreferredProvider(p) {
+  try {
+    fs.mkdirSync(path.join(__dirname, '.state'), { recursive: true });
+    fs.writeFileSync(path.join(__dirname, '.state', 'provider.txt'), String(p));
+  } catch (e) { /* بهترین تلاش */ }
+}
+
 (async () => {
   state.load();
-  const result = await runScan({ log: (...a) => console.log('[bot]', ...a) });
+  const preferred = readPreferredProvider();
+  if (preferred) console.log('[bot] صرافی ترجیحی از اجرای قبلی:', preferred);
+  const result = await runScan({ log: (...a) => console.log('[bot]', ...a), preferredProvider: preferred });
   state.save();
+  if (result.ok && result.provider) writePreferredProvider(result.provider);
 
   console.log(`[bot] خلاصه: صرافی=${result.provider} | تحلیل=${result.analyzed} | سیگنال=${result.signals.length} | ارسال=${result.sent}${result.skippedDup ? ` | رد به‌خاطر cooldown=${result.skippedDup}` : ''}`);
 

@@ -28,8 +28,8 @@ async function runScan(opts = {}) {
   };
 
   try {
-    // ۱) صرافی فعال (با زنجیرهٔ fallback)
-    const { provider, tickers, errors: tErr } = await providers.getTickers();
+    // ۱) صرافی فعال (با زنجیرهٔ fallback) — صرافی ترجیحی از اجرای قبلیِ موفق اول تلاش می‌شود
+    const { provider, tickers, errors: tErr } = await providers.getTickers(opts.preferredProvider || null);
     result.provider = provider;
     if (tErr.length) result.errors.push(...tErr);
     log(`صرافی داده: ${provider} (${tickers.length} جفت‌ارز)`);
@@ -112,29 +112,39 @@ async function runScan(opts = {}) {
         if (r.sent) { result.sent++; log(`ارسال شد: ${sig.symbol} (${sig.score})`); }
         else log(`ارسال ناموفق: ${sig.symbol} — ${r.reason}`);
       }
-      // پیام «نزدیک به سیگنال» — فقط اگر سیگنال کامل نداریم یا کافی نیستند
-      if (config.SEND_NEAR && nearAll.length && result.sent === 0) {
-        const nearList = nearAll.slice(0, config.NEAR_MAX_ITEMS);
-        const key = `near:${config.QUOTE}:${nearList.map(n => n.symbol).sort().join('-').slice(0, 120)}`;
-        const fresh = await state.acquire(key, config.NEAR_COOLDOWN_HOURS * 3600);
-        if (fresh) {
-          const msg = tg.buildNearMessage(nearList, ctx);
+      // هیچ سیگنالی ارسال نشد → پیام وضعیت به تلگرام
+      if (result.sent === 0) {
+        if (config.ALWAYS_REPORT) {
+          // در هر اجرا پیام «چیزی پیدا نشد» + نزدیک‌ترین‌ها (همیشه پیام بده)
+          const msg = tg.buildNoResultMessage(result, ctx, nearAll, analyzed.slice(0, 3));
           const r = await tg.sendTelegram(msg);
-          result.messages.push({ symbol: '_near_', ok: r.sent, reason: r.reason, text: msg });
+          result.messages.push({ symbol: '_noresult_', ok: r.sent, reason: r.reason, text: msg });
           if (r.sent) result.sent++;
         } else {
-          result.skippedDup++;
-        }
-      }
-      // heartbeat روزانه وقتی هیچ پیامی نفرستادیم (تا کاربر از سلامت ربات مطمئن شود)
-      if (result.sent === 0 && HEARTBEAT_HOURS > 0) {
-        const dayKey = `hb:${config.QUOTE}:${Math.floor(Date.now() / (HEARTBEAT_HOURS * 3600 * 1000))}`;
-        const fresh = await state.acquire(dayKey, HEARTBEAT_HOURS * 3600 + 3600);
-        if (fresh) {
-          const msg = tg.buildStatusMessage(result);
-          const r = await tg.sendTelegram(msg);
-          result.messages.push({ symbol: '_status_', ok: r.sent, reason: r.reason, text: msg });
-          if (r.sent) result.sent++;
+          // حالت قدیمی: پیام «نزدیک به سیگنال» با cooldown + heartbeat روزانه
+          if (config.SEND_NEAR && nearAll.length) {
+            const nearList = nearAll.slice(0, config.NEAR_MAX_ITEMS);
+            const key = `near:${config.QUOTE}:${nearList.map(n => n.symbol).sort().join('-').slice(0, 120)}`;
+            const fresh = await state.acquire(key, config.NEAR_COOLDOWN_HOURS * 3600);
+            if (fresh) {
+              const msg = tg.buildNearMessage(nearList, ctx);
+              const r = await tg.sendTelegram(msg);
+              result.messages.push({ symbol: '_near_', ok: r.sent, reason: r.reason, text: msg });
+              if (r.sent) result.sent++;
+            } else {
+              result.skippedDup++;
+            }
+          }
+          if (result.sent === 0 && HEARTBEAT_HOURS > 0) {
+            const dayKey = `hb:${config.QUOTE}:${Math.floor(Date.now() / (HEARTBEAT_HOURS * 3600 * 1000))}`;
+            const fresh = await state.acquire(dayKey, HEARTBEAT_HOURS * 3600 + 3600);
+            if (fresh) {
+              const msg = tg.buildStatusMessage(result);
+              const r = await tg.sendTelegram(msg);
+              result.messages.push({ symbol: '_status_', ok: r.sent, reason: r.reason, text: msg });
+              if (r.sent) result.sent++;
+            }
+          }
         }
       }
     } else {
@@ -142,8 +152,12 @@ async function runScan(opts = {}) {
       for (const sig of signals.slice(0, config.MAX_SIGNALS_PER_RUN)) {
         result.messages.push({ symbol: sig.symbol, ok: false, reason: 'dry-run', text: tg.buildSignalMessage(sig) });
       }
-      if (config.SEND_NEAR && nearAll.length && signals.length === 0) {
-        result.messages.push({ symbol: '_near_', ok: false, reason: 'dry-run', text: tg.buildNearMessage(nearAll.slice(0, config.NEAR_MAX_ITEMS), ctx) });
+      if (signals.length === 0) {
+        if (config.ALWAYS_REPORT) {
+          result.messages.push({ symbol: '_noresult_', ok: false, reason: 'dry-run', text: tg.buildNoResultMessage(result, ctx, nearAll, analyzed.slice(0, 3)) });
+        } else if (config.SEND_NEAR && nearAll.length) {
+          result.messages.push({ symbol: '_near_', ok: false, reason: 'dry-run', text: tg.buildNearMessage(nearAll.slice(0, config.NEAR_MAX_ITEMS), ctx) });
+        }
       }
     }
 

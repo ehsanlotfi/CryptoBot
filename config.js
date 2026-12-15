@@ -34,6 +34,8 @@ const config = {
   MAX_SIGNALS_PER_RUN: num('MAX_SIGNALS_PER_RUN', 5),
   SEND_NEAR: bool('SEND_NEAR', true),
   NEAR_MAX_ITEMS: num('NEAR_MAX_ITEMS', 6),
+  // پیام «چیزی پیدا نشد» بعد از هر اسکن بدون سیگنال (false → فقط heartbeat روزانه)
+  ALWAYS_REPORT: bool('ALWAYS_REPORT', true),
 
   // جلوگیری از تکرار
   COOLDOWN_HOURS: num('COOLDOWN_HOURS', 4),

@@ -45,5 +45,7 @@ jobs:
           MAX_SIGNALS_PER_RUN: '5'        # حداکثر سیگنال در هر اجرا
           COOLDOWN_HOURS: '4'             # سرد بودن هر ارز بعد از ارسال سیگنال
           MIN_QUOTE_VOLUME_USD: '3000000' # حداقل حجم روزانه (دلار)
-          STATUS_HEARTBEAT_HOURS: '24'    # پیام وضعیت روزانه وقتی سیگنالی نیست (0 = خاموش)
+          ALWAYS_REPORT: '1'              # 1 = در هر اجرا بدون سیگنال، پیام «چیزی پیدا نشد» بیاید؛ 0 = فقط پیام وضعیت روزانه
+          STATUS_HEARTBEAT_HOURS: '24'    # فقط وقتی ALWAYS_REPORT=0 مؤثر است
+          # PROVIDER: 'okx'               # اگر نمی‌خواهید خطاهای binance/bybit (451/403) در Summary بیاید، این خط را از کامنت دربیاورید
         run: node run.js

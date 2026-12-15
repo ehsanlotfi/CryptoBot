@@ -128,13 +128,16 @@ async function tickersKucoin() {
 
 const TICKERS_FN = { binance: tickersBinance, bybit: tickersBybit, okx: tickersOkx, gate: tickersGate, kucoin: tickersKucoin };
 
-async function getTickers() {
+async function getTickers(preferred) {
   memoryDeadProviders = [];
+  // ترتیب تلاش: صرافی ترجیحی (از اجرای قبلیِ موفق) → صرافیِ موفقِ همین نمونه → ترتیب پیش‌فرض
   const order = config.PROVIDER !== 'auto'
     ? [config.PROVIDER]
-    : (memoryProvider && PROVIDER_ORDER.includes(memoryProvider))
-      ? [memoryProvider, ...PROVIDER_ORDER.filter(p => p !== memoryProvider)]
-      : PROVIDER_ORDER;
+    : (preferred && PROVIDER_ORDER.includes(preferred))
+      ? [preferred, ...PROVIDER_ORDER.filter(p => p !== preferred)]
+      : (memoryProvider && PROVIDER_ORDER.includes(memoryProvider))
+        ? [memoryProvider, ...PROVIDER_ORDER.filter(p => p !== memoryProvider)]
+        : PROVIDER_ORDER;
   const errors = [];
   for (const p of order) {
     try {

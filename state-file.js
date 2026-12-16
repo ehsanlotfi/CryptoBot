@@ -17,9 +17,9 @@ function load() {
   } catch (e) {
     data = {};
   }
-  // پاکسازی کلیدهای منقضی موقع بارگذاری
+  // پاکسازی کلیدهای منقضی موقع بارگذاری (فقط کلیدهای عددی = timestamp انقضا؛ predictions و... دست‌نخورده می‌مانند)
   const now = Date.now();
-  for (const k of Object.keys(data)) if (!(data[k] > now)) delete data[k];
+  for (const k of Object.keys(data)) if (typeof data[k] === 'number' && !(data[k] > now)) delete data[k];
 }
 
 function save() {
@@ -44,4 +44,16 @@ async function acquire(key, ttlSec) {
 
 function backend() { return 'github-actions-cache (.state/state.json)'; }
 
-module.exports = { load, save, acquire, backend };
+// ---------- پیش‌بینی‌ها (دو باکس تلگرام): بین اجراها در state.json می‌مانند ----------
+// هر آیتم: { symbol, entryLow, entryHigh, target, targetPct, sl, slPct, score, status: 'pending'|'hit'|'miss' }
+function getPredictions() {
+  if (!data) load();
+  return Array.isArray(data.predictions) ? data.predictions : [];
+}
+
+function setPredictions(list) {
+  if (!data) load();
+  data.predictions = Array.isArray(list) ? list : [];
+}
+
+module.exports = { load, save, acquire, backend, getPredictions, setPredictions };

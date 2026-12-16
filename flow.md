@@ -1,9 +1,9 @@
 # CryptoBot — System Flow
 
-> Flowcharts for the crypto signal bot (bot version **v2.4**).
+> Flowcharts for the crypto prediction bot (bot version **v3.0**).
 > GitHub renders the Mermaid blocks below natively — or paste any block into [mermaid.live](https://mermaid.live) to preview.
 
-**One run = one 4-second scan cycle:** trigger → market data → universe filter → deep analysis → scoring → Telegram delivery → memory update.
+**One run = one scan cycle:** trigger → market data → universe filter → deep analysis → scoring → **two Telegram boxes** (Box 1: Hit/Miss/Pending review of previous predictions · Box 2: new predictions, max 5, USDT prices) → memory update.
 
 ---
 
@@ -22,8 +22,8 @@ flowchart TD
         SCORE["strategy.js<br>setup detection, score 0-100<br>entry / SL / TP levels"]
     end
 
-    DELIVER["telegram.js<br>signals or 'no setup found' report"]
-    MEMORY["state-file.js<br>save cooldown + provider memory"]
+    DELIVER["telegram.js<br>box 1: Hit/Miss/Pending review<br>box 2: new predictions (max 5)"]
+    MEMORY["state-file.js<br>save predictions + provider memory"]
     SUMMARY["GitHub Actions Summary<br>Markdown run report"]
 
     CRON --> INIT
@@ -77,45 +77,47 @@ flowchart LR
 
 ---
 
-## 3. Scoring and Reporting Decisions
+## 3. Prediction Lifecycle (Hit / Miss / Pending)
 
-Per-symbol decisions (thresholds from `scan.yml` env). After all symbols are processed, the bot guarantees exactly one outcome per run.
+Each run first evaluates tracked predictions against the latest prices (SL is checked before the target — conservative), then picks new predictions: score >= 50 (the 50% winrate gate), symbols already Pending are excluded, top 5 by score. Tracked predictions live in `.state/state.json` and survive between runs via the Actions cache.
 
 ```mermaid
 flowchart TD
-    SYM["symbol analyzed<br>score 0-100"]
-    G{"score >= 70?<br>(SIGNAL_THRESHOLD)"}
-    COOL{"cooldown fresh?<br>(4h per symbol+setup)"}
-    SEND["send BUY signal<br>max 5 per run"]
-    DUP["skipped: duplicate"]
-    NEAR["near-signal list<br>(score 60-69)"]
-    NONE["no setup (score < 60)"]
-    SENT{"nothing sent<br>in this run?"}
-    NRES["send 'no setup found' report<br>market status + nearest 3<br>(ALWAYS_REPORT=1)"]
-    HB["daily heartbeat status<br>every 24h (ALWAYS_REPORT=0)"]
+    LOAD["load pending predictions<br>from .state"]
+    EVAL{"latest price<br>vs levels?"}
+    HIT["status = Hit<br>(target reached)"]
+    MISS["status = Miss<br>(SL reached)"]
+    PEND["stays Pending<br>(between levels / no price)"]
+    SCORED["new scan results<br>score 0-100"]
+    GATE{"score >= 50?<br>(winrate target)"}
+    SKIP["skip: already Pending"]
+    PICK["top 5 by score<br>new predictions"]
+    SEND["Box 1: Hit / Miss / Pending review<br>Box 2: new predictions table"]
 
-    SYM --> G
-    G -- "yes" --> COOL
-    COOL -- "yes" --> SEND
-    COOL -- "no" --> DUP
-    G -- "60-69" --> NEAR
-    G -- "below" --> NONE
-    SEND --> SENT
-    DUP --> SENT
-    NEAR --> SENT
-    NONE --> SENT
-    SENT -- "yes" --> NRES
-    SENT -- "no (legacy mode)" --> HB
+    LOAD --> EVAL
+    EVAL -- "price <= SL" --> MISS
+    EVAL -- "price >= target" --> HIT
+    EVAL -- "otherwise" --> PEND
+    SCORED --> GATE
+    GATE -- "yes and fresh" --> PICK
+    GATE -- "already Pending" --> SKIP
+    HIT --> SEND
+    MISS --> SEND
+    PEND --> SEND
+    PICK --> SEND
 
     classDef proc fill:#EFF6FF,stroke:#3B82F6,stroke-width:1.5px,color:#1E293B
     classDef dec fill:#FFF7ED,stroke:#F59E0B,stroke-width:2px,color:#1E293B
     classDef ok fill:#F0FDF4,stroke:#10B981,stroke-width:1.5px,color:#1E293B
     classDef mut fill:#F1F5F9,stroke:#94A3B8,stroke-width:1.5px,color:#475569
-    class SYM,SEND proc
-    class G,COOL,SENT dec
-    class NRES,HB ok
-    class DUP,NEAR,NONE mut
+    class LOAD,SCORED proc
+    class EVAL,GATE dec
+    class HIT,SEND ok
+    class PEND,SKIP,PICK,MISS mut
 ```
+
+Box 1 rows (Hit first, then Miss, then Pending): `SYMBOL | Hit` · `SYMBOL | Miss` · `SYMBOL | Pending`.
+Box 2 rows (all prices in USDT): `SYMBOL | entryLow-entryHigh | target (x%) | SL(y%)` — e.g. `ETH | 1.255-1.265 | 1.35 (5%) | 1.245(1%)`.
 
 ---
 
@@ -125,7 +127,7 @@ Messages go to **every chat** in the comma-separated `TG_CHAT_ID` list. If the l
 
 ```mermaid
 flowchart TD
-    MSG["message ready<br>signal / near / status / no-result"]
+    MSG["message ready<br>review box / predictions box"]
     TOK{"TG_BOT_TOKEN set?"}
     WARN["Summary warning:<br>'Telegram not configured'"]
     SRC{"chat ids available?"}
@@ -193,4 +195,4 @@ flowchart TD
 | Config & memory | `config.js`, `state-file.js` |
 | Docs & QA | `README.md`, `flow.md`, `test.js`, `package.json` |
 
-**Key parameters** (all overridable in `scan.yml`): `SIGNAL_THRESHOLD=70`, `NEAR_THRESHOLD=60`, `CANDIDATES_LIMIT=18`, `MAX_SIGNALS_PER_RUN=5`, `COOLDOWN_HOURS=4`, `ALWAYS_REPORT=1`, `FETCH_CONCURRENCY=4`, schedule `2-59/5 * * * *`.
+**Key parameters** (all overridable in `scan.yml`): `PREDICTION_THRESHOLD=50` (winrate target), `PREDICTION_COUNT=5`, `PREDICTION_MAX_TRACKED=15`, `CANDIDATES_LIMIT=18`, `FETCH_CONCURRENCY=4`, schedule `2-59/5 * * * *`.

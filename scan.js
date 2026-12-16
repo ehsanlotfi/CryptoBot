@@ -8,12 +8,6 @@ const strategy = require('./strategy');
 const state = require('./state-file');
 const tg = require('./telegram');
 
-// پیام وضعیت قلبی: اگر هیچ سیگنالی ارسال نشد، هر X ساعت یک گزارش «همه‌چیز کار می‌کند»
-const HEARTBEAT_HOURS = (() => {
-  const v = Number(process.env.STATUS_HEARTBEAT_HOURS);
-  return Number.isFinite(v) ? v : 24; // پیش‌فرض: یک بار در روز؛ 0 = خاموش
-})();
-
 async function runScan(opts = {}) {
   const log = typeof opts.log === 'function' ? opts.log : (() => {});
   const dryRun = !!opts.dryRun;
@@ -21,7 +15,7 @@ async function runScan(opts = {}) {
   const result = {
     ok: false,
     durationMs: 0, provider: null, topN: 0, matchedPairs: 0,
-    analyzed: 0, candidates: [], signals: [], near: [],
+    analyzed: 0, candidates: [], predictions: [], reviewEvaluated: [], near: [],
     sent: 0, skippedDup: 0, errors: [], stateBackend: state.backend(),
     telegramConfigured: !!config.TG_BOT_TOKEN, // TG_CHAT_ID می‌تواند خالی باشد؛ بات خودش کشفش می‌کند
     messages: [],
@@ -92,81 +86,55 @@ async function runScan(opts = {}) {
     if (kErr.length) result.errors.push(...kErr.slice(0, 5));
     log(`تحلیل کامل شد: ${analyzed.length} ارز`);
 
-    // ۶) جدا کردن سیگنال‌های کامل و «نزدیک به سیگنال»
-    analyzed.sort((a, b) => b.score - a.score);
-    const signals = analyzed.filter(s => s.score >= config.SIGNAL_THRESHOLD);
-    const nearAll = analyzed.filter(s => s.score >= config.NEAR_THRESHOLD && s.score < config.SIGNAL_THRESHOLD);
-    result.signals = signals.map(s => ({ symbol: s.symbol, score: s.score, setup: s.setup, rr: s.levels.rr }));
-    result.near = nearAll.map(s => ({ symbol: s.symbol, score: s.score, setup: s.setup }));
+    // ۶) پیش‌بینی‌ها: ارزیابی pendingهای قبلی با آخرین قیمت‌ها + انتخاب پیش‌بینی‌های جدید
+    const priceMap = new Map();
+    for (const t of tickers) {
+      const base = String(t.pair || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (base.endsWith(config.QUOTE) && base.length > config.QUOTE.length) {
+        const sym = base.slice(0, base.length - config.QUOTE.length);
+        if (Number.isFinite(t.last) && !priceMap.has(sym)) priceMap.set(sym, t.last);
+      }
+    }
+    const priceOf = (sym) => priceMap.get(sym);
+    const { evaluated, stillPending } = evaluatePredictions(state.getPredictions(), priceOf);
+    const pendingSymbols = stillPending.map(p => p.symbol);
+    const newPreds = selectPredictions(analyzed, pendingSymbols, config.PREDICTION_THRESHOLD, config.PREDICTION_COUNT);
+    // ادغام + سقف نگهداری (قدیمی‌ترین pendingها حذف می‌شوند)
+    let tracked = [...stillPending, ...newPreds];
+    if (tracked.length > config.PREDICTION_MAX_TRACKED) tracked = tracked.slice(tracked.length - config.PREDICTION_MAX_TRACKED);
+    state.setPredictions(tracked);
+    result.predictions = newPreds;
+    result.reviewEvaluated = evaluated.map(p => `${p.symbol}:${p.status === 'hit' ? 'Hit' : 'Miss'}`);
+    if (evaluated.length) log(`ارزیابی پیش‌بینی‌ها: ${result.reviewEvaluated.join(', ')}`);
+    log(`پیش‌بینی‌های جدید (${newPreds.length}): ${newPreds.map(p => p.symbol).join(', ') || '—'}`);
 
-    // ۷) ارسال سیگنال‌ها (با cooldown و سقف تعداد)
+    // ۷) ارسال دو باکس به تلگرام — دقیقاً مطابق قالب، بدون هیچ توضیح اضافه
     if (!dryRun) {
-      const toSend = signals.slice(0, config.MAX_SIGNALS_PER_RUN);
-      for (const sig of toSend) {
-        const key = `sig:${config.QUOTE}:${sig.symbol}:${sig.setup}`;
-        const fresh = await state.acquire(key, config.COOLDOWN_HOURS * 3600);
-        if (!fresh) { result.skippedDup++; log(`${sig.symbol}: در cooldown بود، ارسال نشد`); continue; }
-        const msg = tg.buildSignalMessage(sig);
-        const r = await tg.sendTelegram(msg);
+      const reviewText = tg.buildReviewMessage([...evaluated, ...stillPending]);
+      if (reviewText) {
+        const r = await tg.sendTelegram(reviewText, null);
         if (r.note) log(r.note);
-        if (r.sent && r.reason) log(r.reason); // ارسال جزئی: بعضی چت‌ها ناموفق
-        result.messages.push({ symbol: sig.symbol, ok: r.sent, reason: r.reason, text: msg });
-        if (r.sent) { result.sent++; log(`ارسال شد: ${sig.symbol} (${sig.score})`); }
-        else log(`ارسال ناموفق: ${sig.symbol} — ${r.reason}`);
+        if (r.sent && r.reason) log(r.reason);
+        result.messages.push({ symbol: '_review_', ok: r.sent, reason: r.reason, text: reviewText });
+        if (r.sent) { result.sent++; log('باکس ۱ (بررسی) ارسال شد'); }
+        else log(`ارسال باکس ۱ ناموفق: ${r.reason}`);
       }
-      // هیچ سیگنالی ارسال نشد → پیام وضعیت به تلگرام
-      if (result.sent === 0) {
-        if (config.ALWAYS_REPORT) {
-          // در هر اجرا پیام «چیزی پیدا نشد» + نزدیک‌ترین‌ها (همیشه پیام بده)
-          const msg = tg.buildNoResultMessage(result, ctx, nearAll, analyzed.slice(0, 3));
-          const r = await tg.sendTelegram(msg);
-          if (r.note) log(r.note);
-          if (r.sent && r.reason) log(r.reason); // ارسال جزئی: بعضی چت‌ها ناموفق
-          result.messages.push({ symbol: '_noresult_', ok: r.sent, reason: r.reason, text: msg });
-          if (r.sent) result.sent++;
-        } else {
-          // حالت قدیمی: پیام «نزدیک به سیگنال» با cooldown + heartbeat روزانه
-          if (config.SEND_NEAR && nearAll.length) {
-            const nearList = nearAll.slice(0, config.NEAR_MAX_ITEMS);
-            const key = `near:${config.QUOTE}:${nearList.map(n => n.symbol).sort().join('-').slice(0, 120)}`;
-            const fresh = await state.acquire(key, config.NEAR_COOLDOWN_HOURS * 3600);
-            if (fresh) {
-              const msg = tg.buildNearMessage(nearList, ctx);
-              const r = await tg.sendTelegram(msg);
-              if (r.note) log(r.note);
-              if (r.sent && r.reason) log(r.reason);
-              result.messages.push({ symbol: '_near_', ok: r.sent, reason: r.reason, text: msg });
-              if (r.sent) result.sent++;
-            } else {
-              result.skippedDup++;
-            }
-          }
-          if (result.sent === 0 && HEARTBEAT_HOURS > 0) {
-            const dayKey = `hb:${config.QUOTE}:${Math.floor(Date.now() / (HEARTBEAT_HOURS * 3600 * 1000))}`;
-            const fresh = await state.acquire(dayKey, HEARTBEAT_HOURS * 3600 + 3600);
-            if (fresh) {
-              const msg = tg.buildStatusMessage(result);
-              const r = await tg.sendTelegram(msg);
-              if (r.note) log(r.note);
-              if (r.sent && r.reason) log(r.reason);
-              result.messages.push({ symbol: '_status_', ok: r.sent, reason: r.reason, text: msg });
-              if (r.sent) result.sent++;
-            }
-          }
-        }
+      const predText = tg.buildPredictionsMessage(newPreds);
+      if (predText) {
+        const r = await tg.sendTelegram(predText, null);
+        if (r.note) log(r.note);
+        if (r.sent && r.reason) log(r.reason);
+        result.messages.push({ symbol: '_predictions_', ok: r.sent, reason: r.reason, text: predText });
+        if (r.sent) { result.sent++; log('باکس ۲ (پیش‌بینی‌ها) ارسال شد'); }
+        else log(`ارسال باکس ۲ ناموفق: ${r.reason}`);
       }
+      if (!reviewText && !predText) log('هیچ باکسی برای ارسال نبود');
     } else {
-      // dry-run: پیام‌ها را می‌سازیم ولی نمی‌فرستیم
-      for (const sig of signals.slice(0, config.MAX_SIGNALS_PER_RUN)) {
-        result.messages.push({ symbol: sig.symbol, ok: false, reason: 'dry-run', text: tg.buildSignalMessage(sig) });
-      }
-      if (signals.length === 0) {
-        if (config.ALWAYS_REPORT) {
-          result.messages.push({ symbol: '_noresult_', ok: false, reason: 'dry-run', text: tg.buildNoResultMessage(result, ctx, nearAll, analyzed.slice(0, 3)) });
-        } else if (config.SEND_NEAR && nearAll.length) {
-          result.messages.push({ symbol: '_near_', ok: false, reason: 'dry-run', text: tg.buildNearMessage(nearAll.slice(0, config.NEAR_MAX_ITEMS), ctx) });
-        }
-      }
+      // dry-run: باکس‌ها را می‌سازیم ولی نمی‌فرستیم
+      const reviewText = tg.buildReviewMessage([...evaluated, ...stillPending]);
+      if (reviewText) result.messages.push({ symbol: '_review_', ok: false, reason: 'dry-run', text: reviewText });
+      const predText = tg.buildPredictionsMessage(newPreds);
+      if (predText) result.messages.push({ symbol: '_predictions_', ok: false, reason: 'dry-run', text: predText });
     }
 
     result.ok = true;
@@ -180,4 +148,35 @@ async function runScan(opts = {}) {
   return result;
 }
 
-module.exports = { runScan };
+// ---------- توابع خالص پیش‌بینی (قابل تست) ----------
+// ارزیابی pendingها با آخرین قیمت: اول حد ضرر (محافظه‌کارانه)، بعد تارگت
+function evaluatePredictions(tracked, priceOf) {
+  const evaluated = [], stillPending = [];
+  for (const p of (tracked || []).filter(x => x && x.status === 'pending')) {
+    const price = priceOf(p.symbol);
+    if (!Number.isFinite(price)) { stillPending.push(p); continue; }
+    if (price <= p.sl) { evaluated.push({ ...p, status: 'miss' }); continue; }
+    if (price >= p.target) { evaluated.push({ ...p, status: 'hit' }); continue; }
+    stillPending.push(p);
+  }
+  return { evaluated, stillPending };
+}
+
+// انتخاب پیش‌بینی‌های جدید: امتیاز >= آستانه (winrate هدف 50%)، بدون نمونهٔ pending تکراری، اولویت امتیاز بالاتر
+function selectPredictions(scored, pendingSymbols, threshold, count) {
+  const taken = new Set(pendingSymbols || []);
+  return (scored || [])
+    .filter(s => s && s.levels && Number.isFinite(s.score) && s.score >= threshold && !taken.has(s.symbol))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, count)
+    .map(s => ({
+      symbol: s.symbol,
+      entryLow: s.levels.entryLow, entryHigh: s.levels.entryHigh,
+      target: s.levels.tp1, targetPct: s.levels.tp1Pct,
+      sl: s.levels.sl, slPct: s.levels.slPct,
+      score: s.score,
+      status: 'pending',
+    }));
+}
+
+module.exports = { runScan, evaluatePredictions, selectPredictions };

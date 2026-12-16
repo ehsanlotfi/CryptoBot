@@ -125,4 +125,44 @@ function approx(a, b, eps = 1e-6) {
   assert.ok(ci.closePos > 0.5);
 }
 
-console.log('✅ همهٔ ۱۲ تست اندیکاتور پاس شد.');
+// ۱۳) پیش‌بینی‌ها: ارزیابی Hit/Miss/Pending با آخرین قیمت‌ها
+{
+  const { evaluatePredictions } = require('./scan');
+  const prices = { BTC: 50000, XRP: 0.5, ETH: 2400 }; // SOL قیمت ندارد → pending می‌ماند
+  const tracked = [
+    { symbol: 'BTC', target: 48000, sl: 46000, status: 'pending' },
+    { symbol: 'XRP', target: 0.6, sl: 0.55, status: 'pending' },
+    { symbol: 'ETH', target: 2500, sl: 2350, status: 'pending' },
+    { symbol: 'SOL', target: 200, sl: 180, status: 'pending' },
+  ];
+  const { evaluated, stillPending } = evaluatePredictions(tracked, s => prices[s]);
+  assert.strictEqual(evaluated.find(p => p.symbol === 'BTC').status, 'hit');
+  assert.strictEqual(evaluated.find(p => p.symbol === 'XRP').status, 'miss');
+  assert.strictEqual(stillPending.length, 2); // ETH و SOL
+  assert.ok(stillPending.every(p => p.status === 'pending'));
+}
+
+// ۱۴) انتخاب پیش‌بینی‌های جدید (آستانه + حذف pending تکراری) + قالب دقیق دو باکس
+{
+  const { selectPredictions } = require('./scan');
+  const tg = require('./telegram');
+  const scored = [
+    { symbol: 'A', score: 80, levels: { entryLow: 1.255, entryHigh: 1.265, tp1: 1.35, tp1Pct: 7.1, sl: 1.245, slPct: 1.2 } },
+    { symbol: 'B', score: 65, levels: { entryLow: 2, entryHigh: 2.1, tp1: 2.3, tp1Pct: 9.5, sl: 1.95, slPct: 3.6 } },
+    { symbol: 'C', score: 45, levels: { entryLow: 3, entryHigh: 3.1, tp1: 3.3, tp1Pct: 6.4, sl: 2.95, slPct: 2.9 } }, // زیر آستانهٔ 50
+  ];
+  const preds = selectPredictions(scored, ['B'], 50, 5);
+  assert.strictEqual(preds.length, 1); // B در pending است، C زیر آستانه
+  assert.strictEqual(preds[0].symbol, 'A');
+  const box2 = tg.buildPredictionsMessage(preds);
+  assert.strictEqual(box2, 'A | 1.255-1.265 | 1.350 (7%) | 1.245(1%)');
+  const box1 = tg.buildReviewMessage([
+    { symbol: 'BTC', status: 'pending' },
+    { symbol: 'XRP', status: 'miss' },
+    { symbol: 'ETH', status: 'hit' },
+  ]);
+  assert.strictEqual(box1, 'ETH | Hit\nXRP | Miss\nBTC | Pending'); // ترتیب: Hit، Miss، Pending
+  assert.strictEqual(tg.buildReviewMessage([]), ''); // اجرای اول: باکس ۱ خالی → ارسال نمی‌شود
+}
+
+console.log('✅ همهٔ ۱۴ تست (اندیکاتور + پیش‌بینی) پاس شد.');

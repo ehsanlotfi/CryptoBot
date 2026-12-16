@@ -29,14 +29,18 @@ const config = {
   MIN_QUOTE_VOLUME_USD: num('MIN_QUOTE_VOLUME_USD', 3e6),
   PROVIDER: (process.env.PROVIDER || 'auto').toLowerCase(),
 
-  // آستانه‌های سیگنال
+  // آستانه‌های سیگنال (قدیمی — در جریان جدید «دو باکس» استفاده نمی‌شوند)
   SIGNAL_THRESHOLD: num('SIGNAL_THRESHOLD', 70),
   NEAR_THRESHOLD: num('NEAR_THRESHOLD', 60),
   MAX_SIGNALS_PER_RUN: num('MAX_SIGNALS_PER_RUN', 5),
   SEND_NEAR: bool('SEND_NEAR', true),
   NEAR_MAX_ITEMS: num('NEAR_MAX_ITEMS', 6),
-  // پیام «چیزی پیدا نشد» بعد از هر اسکن بدون سیگنال (false → فقط heartbeat روزانه)
   ALWAYS_REPORT: bool('ALWAYS_REPORT', true),
+
+  // پیش‌بینی‌ها (دو باکس تلگرام) — winrate هدف 50%
+  PREDICTION_THRESHOLD: num('PREDICTION_THRESHOLD', 50),     // امتیاز >= 50 → پیش‌بینی
+  PREDICTION_COUNT: num('PREDICTION_COUNT', 5),              // حداکثر ۵ پیش‌بینی در هر اجرا
+  PREDICTION_MAX_TRACKED: num('PREDICTION_MAX_TRACKED', 15), // سقف pendingهای نگهداری‌شده
 
   // جلوگیری از تکرار
   COOLDOWN_HOURS: num('COOLDOWN_HOURS', 4),

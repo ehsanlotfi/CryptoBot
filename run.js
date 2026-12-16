@@ -12,7 +12,7 @@ const { runScan } = require('./scan');
 const REGIME_FA = { on: 'صعودی (ریسک‌آن)', neutral: 'خنثی', off: 'ضعیف (ریسک‌آف)' };
 
 // نسخهٔ بات — در لاگ و Summary چاپ می‌شود تا مطمئن شوید آخرین کد روی گیت‌هاب دیپلوی شده است
-const BOT_VERSION = '2.4';
+const BOT_VERSION = '3.0';
 
 // نوع تریگر این اجرا — از scan.yml با env RUN_EVENT می‌آید (schedule یا workflow_dispatch)
 // برای عیب‌یابی: اگر در اجراهای بعدی «نوع اجرا» فقط «دستی» باشد یعنی cron هنوز نریخته است
@@ -43,7 +43,7 @@ function writePreferredProvider(p) {
   state.save();
   if (result.ok && result.provider) writePreferredProvider(result.provider);
 
-  console.log(`[bot] خلاصه: صرافی=${result.provider} | تحلیل=${result.analyzed} | سیگنال=${result.signals.length} | ارسال=${result.sent}${result.skippedDup ? ` | رد به‌خاطر cooldown=${result.skippedDup}` : ''}`);
+  console.log(`[bot] خلاصه: صرافی=${result.provider} | تحلیل=${result.analyzed} | پیش‌بینی=${result.predictions.length} | ارسال=${result.sent}`);
 
   // خلاصهٔ Markdown در صفحهٔ Summary این اجرای Actions
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
@@ -59,34 +59,22 @@ function writePreferredProvider(p) {
     L.push(`- **صرافی داده:** ${result.provider || '—'} | ارزهای برتر: **${result.topN}** | تحلیل عمیق: **${result.analyzed}**`);
     L.push(`- **وضعیت بازار (BTC):** ${REGIME_FA[result.regime] || result.regime || '—'}${result.fng ? ` | ترس‌و‌طمع: **${result.fng.value}** (${result.fng.label})` : ''}`);
     L.push('');
-    if (result.signals.length) {
-      L.push('### 🟢 سیگنال‌های خرید (ارسال‌شده به تلگرام)');
+    if (result.predictions.length) {
+      L.push('### 🎯 پیش‌بینی‌های جدید (باکس ۲ تلگرام)');
       L.push('');
-      L.push('| ارز | امتیاز | ستاپ | ریسک/ریوارد |');
-      L.push('|---|---|---|---|');
-      for (const s of result.signals) L.push(`| **${s.symbol}** | ${s.score}/100 | ${s.setup} | 1:${Number(s.rr).toFixed(1)} |`);
-      if (result.skippedDup) L.push(`\n⏭️ ${result.skippedDup} سیگنال به‌خاطر cooldown تکراری ارسال نشد.`);
+      L.push('| ارز | امتیاز | ورود (USDT) | تارگت | حد ضرر |');
+      L.push('|---|---|---|---|---|');
+      for (const p of result.predictions) L.push(`| **${p.symbol}** | ${p.score}/100 | ${p.entryLow}-${p.entryHigh} | ${p.target} (+${Math.round(p.targetPct)}%) | ${p.sl} (-${Math.abs(Math.round(p.slPct))}%) |`);
     } else {
-      // وضعیت واقعی پیام «چیزی پیدا نشد» به تلگرام را نشان بده
-      const nr = result.messages.find(m => m.symbol === '_noresult_');
-      if (nr && nr.ok) {
-        L.push('⚪ ستاپ خریدِ معتبری با امتیاز کافی پیدا نشد — ✅ **پیام «چیزی پیدا نشد» به تلگرام ارسال شد.**');
-      } else if (nr) {
-        L.push(`⚪ ستاپ خریدِ معتبری با امتیاز کافی پیدا نشد — ❌ پیام تلگرام ارسال نشد (دلیل: ${nr.reason}).`);
-      } else {
-        L.push('⚪ ستاپ خریدِ معتبری با امتیاز کافی پیدا نشد — پیامی ساخته نشد (`ALWAYS_REPORT` خاموش است).');
-      }
+      L.push('⚪ هیچ ارزی به آستانهٔ winrate 50% نرسید — پیش‌بینی جدیدی ساخته نشد.');
     }
-    // وضعیت ارسال تلگرام وقتی سیگنال هم بوده
-    if (result.signals.length && result.messages.length) {
-      const sentOk = result.messages.filter(m => m.ok).length;
-      if (sentOk === 0) L.push('❌ هیچ پیامی به تلگرام ارسال نشد' + (result.telegramConfigured ? ' — لاگ را ببینید.' : ' — Secrets تلگرام تنظیم نشده‌اند.'));
-    }
-    if (result.near.length) {
-      L.push('');
-      L.push(`### 👀 نزدیک به سیگنال (${result.near.length})`);
-      L.push('');
-      L.push(result.near.map(n => `- **${n.symbol}** — امتیاز ${n.score} — ${n.setup}`).join('\n'));
+    // وضعیت دو باکس تلگرام
+    const rv = result.messages.find(m => m.symbol === '_review_');
+    if (rv) L.push(`\n📋 **باکس ۱ (بررسی Hit/Miss/Pending):** ${rv.ok ? '✅ ارسال شد' : '❌ ارسال نشد'}`);
+    const pb = result.messages.find(m => m.symbol === '_predictions_');
+    if (pb) L.push(`\n🎯 **باکس ۲ (پیش‌بینی‌های جدید):** ${pb.ok ? '✅ ارسال شد' : '❌ ارسال نشد'}`);
+    if (result.reviewEvaluated && result.reviewEvaluated.length) {
+      L.push(`\n🔄 ارزیابی این اجرا: ${result.reviewEvaluated.join(' | ')}`);
     }
     if (result.errors.length) {
       L.push('');

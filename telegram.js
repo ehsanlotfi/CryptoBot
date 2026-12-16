@@ -45,14 +45,14 @@ async function discoverChatId() {
   }
 }
 
-async function postMessage(chatId, text) {
+async function postMessage(chatId, text, parseMode = 'HTML') {
   const res = await fetch(`https://api.telegram.org/bot${config.TG_BOT_TOKEN}/sendMessage`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       chat_id: chatId,
       text,
-      parse_mode: 'HTML',
+      ...(parseMode ? { parse_mode: parseMode } : {}),
       disable_web_page_preview: true,
     }),
     signal: AbortSignal.timeout(10000),
@@ -61,7 +61,7 @@ async function postMessage(chatId, text) {
   return { res, j };
 }
 
-async function sendTelegram(text) {
+async function sendTelegram(text, parseMode = 'HTML') {
   if (!config.TG_BOT_TOKEN) return { sent: false, reason: 'Secret TG_BOT_TOKEN تنظیم نشده (Settings → Secrets and variables → Actions)' };
 
   const notes = [];
@@ -81,7 +81,7 @@ async function sendTelegram(text) {
   // ارسال به همهٔ چت‌ها؛ نتیجهٔ هر چت جداگانه ثبت می‌شود
   const perChat = [];
   for (const chatId of activeChatIds) {
-    const { res, j } = await postMessage(chatId, text);
+    const { res, j } = await postMessage(chatId, text, parseMode);
     if (res.ok && j.ok) { perChat.push({ chatId, ok: true }); continue; }
     const desc = j.description || ('HTTP ' + res.status);
     if (/unauthorized/i.test(desc)) {
@@ -95,7 +95,7 @@ async function sendTelegram(text) {
         activeChatIds = d.candidates.map(c => c.id);
         notes.push(`TG_CHAT_ID قبلی نامعتبر بود؛ خودکار کشف شد: ${activeChatIds.join(', ')} — این مقدار را در Secret TG_CHAT_ID ثبت کنید`);
         for (const cid of activeChatIds) {
-          const r2 = await postMessage(cid, text);
+          const r2 = await postMessage(cid, text, parseMode);
           perChat.push({ chatId: cid, ok: r2.res.ok && r2.j.ok, reason: r2.res.ok && r2.j.ok ? undefined : (r2.j.description || 'HTTP ' + r2.res.status) });
         }
         break;
@@ -106,7 +106,7 @@ async function sendTelegram(text) {
     if (res.status === 429) {
       const ra = Number(j.parameters && j.parameters.retry_after) || 3;
       await sleep(Math.min(ra * 1000, 8000));
-      const r2 = await postMessage(chatId, text);
+      const r2 = await postMessage(chatId, text, parseMode);
       perChat.push({ chatId, ok: r2.res.ok && r2.j.ok, reason: r2.res.ok && r2.j.ok ? undefined : (r2.j.description || 'HTTP ' + r2.res.status) });
       continue;
     }
@@ -218,4 +218,25 @@ function buildNoResultMessage(result, ctx, nearList, topList) {
   return lines.join('\n');
 }
 
-module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage, parseChatCandidates, parseChatIds, discoverChatId };
+// ---------- دو باکس پیش‌بینی (قالب دقیق — بدون هیچ توضیح اضافه) ----------
+const PRED_LABEL = { hit: 'Hit', miss: 'Miss', pending: 'Pending' };
+const PRED_ORDER = { hit: 0, miss: 1, pending: 2 };
+
+// باکس ۱: بررسی پیش‌بینی‌های قبلی — «SYMBOL | Hit/Miss/Pending» (Hitها، بعد Missها، بعد Pendingها)
+function buildReviewMessage(tracked) {
+  const rows = (tracked || [])
+    .filter(p => p && p.symbol && PRED_LABEL[p.status])
+    .sort((a, b) => (PRED_ORDER[a.status] - PRED_ORDER[b.status]))
+    .map(p => `${p.symbol} | ${PRED_LABEL[p.status]}`);
+  return rows.length ? rows.join('\n') : '';
+}
+
+// باکس ۲: پیش‌بینی‌های جدید — «SYMBOL | ورود | تارگت (%) | حدضرر(%)» — همهٔ قیمت‌ها تتر
+function buildPredictionsMessage(preds) {
+  const rows = (preds || [])
+    .filter(p => p && p.symbol && Number.isFinite(p.target) && Number.isFinite(p.sl))
+    .map(p => `${p.symbol} | ${fmtPrice(p.entryLow)}-${fmtPrice(p.entryHigh)} | ${fmtPrice(p.target)} (${Math.round(p.targetPct)}%) | ${fmtPrice(p.sl)}(${Math.abs(Math.round(p.slPct))}%)`);
+  return rows.length ? rows.join('\n') : '';
+}
+
+module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage, parseChatCandidates, parseChatIds, discoverChatId, buildReviewMessage, buildPredictionsMessage };

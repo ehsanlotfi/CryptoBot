@@ -3,11 +3,13 @@
 name: crypto-scan
 
 on:
-  schedule:
-    # هر ۵ دقیقه، با ۲ دقیقه فاصله از ابتدای ساعت — طبق مستندات گیت‌هاب ابتدای ساعت بیشترین بار و تأخیر را دارد
-    - cron: '2-59/5 * * * *'
-  workflow_dispatch: {}      # دکمهٔ «اجرای دستی» در تب Actions برای تست
-
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Trigger source
+        required: false
+        default: manual
+        type: string
 concurrency:
   group: crypto-scan
   cancel-in-progress: false
@@ -39,7 +41,7 @@ jobs:
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          RUN_EVENT: ${{ github.event_name }}   # عیب‌یابی: schedule = اجرای زمان‌بندی‌شده، workflow_dispatch = دستی
+          RUN_EVENT: ${{ inputs.source || github.event_name }}   # عیب‌یابی: schedule = اجرای زمان‌بندی‌شده، workflow_dispatch = دستی
           # ---- تنظیمات اختیاری (در صورت نیاز مقدار را عوض کنید) ----
           SIGNAL_THRESHOLD: '70'          # حداقل امتیاز سیگنال خرید (از 100)
           NEAR_THRESHOLD: '60'            # حداقل امتیاز «نزدیک به سیگنال»

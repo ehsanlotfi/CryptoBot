@@ -41,7 +41,7 @@ jobs:
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          RUN_EVENT: ${{ github.event_name }}   # عیب‌یابی: schedule = اجرای زمان‌بندی‌شده، workflow_dispatch = دستی
+          RUN_EVENT: ${{ inputs.source || github.event_name }}   # عیب‌یابی: schedule = اجرای زمان‌بندی‌شده، workflow_dispatch = دستی
           # ---- تنظیمات اختیاری (در صورت نیاز مقدار را عوض کنید) ----
           SIGNAL_THRESHOLD: '70'          # حداقل امتیاز سیگنال خرید (از 100)
           NEAR_THRESHOLD: '60'            # حداقل امتیاز «نزدیک به سیگنال»

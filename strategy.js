@@ -90,49 +90,44 @@ function buildUniverse(coins, tickers) {
 // ================= پری‌فیلتر (مرحله ۱) =================
 // برای هر ارز در universe یک اسکور ارزان از تیکر 24h؛ بهترین‌ها تحلیل عمیق می‌شوند.
 function preselectCandidates(universe, btcSym = 'BTC') {
-  const minVol = config.MIN_QUOTE_VOLUME_USD;
-  const items = universe.filter(u => u.ticker.quoteVol >= minVol && u.ticker.chg24 !== undefined);
+  const items = universe.filter(item => item.ticker.quoteVol >= config.MIN_QUOTE_VOLUME_USD && Number.isFinite(item.ticker.chg24));
   if (!items.length) return [];
-  const vals = (fn) => items.map(fn).filter(Number.isFinite);
-  const chgAbs = vals(u => Math.abs(u.ticker.chg24 || 0));
-  const vols = vals(u => Math.log10(Math.max(1, u.ticker.quoteVol)));
-  const rankPct = (arr, v) => {
-    if (!arr.length) return 0;
-    const below = arr.filter(x => x <= v).length;
-    return below / arr.length;
-  };
-  const scored = items.map(u => {
-    const t = u.ticker;
-    const range = (t.high24 - t.low24);
-    const posInRange = range > 0 ? (t.last - t.low24) / range : 0.5;
-    const distHigh = range > 0 ? (t.high24 - t.last) / t.high24 : 1;
-    const chgA = Math.abs(t.chg24 || 0);
-    let s = 0.40 * rankPct(chgAbs, chgA);
-    s += 0.25 * rankPct(vols, Math.log10(Math.max(1, t.quoteVol)));
-    // یا نزدیک سقف ۲۴ساعته (شکست در شرف وقوع) یا عمیقاً منفی (برگشت احتمالی)
-    s += 0.20 * Math.max(posInRange > 0.8 ? 1 : 0, posInRange < 0.2 ? 1 : 0);
-    s += 0.15 * (1 - Math.min(1, distHigh * 3));
-    return { ...u, candScore: s };
+  const btc = items.find(item => item.symbol === btcSym);
+  const btcChange = btc ? btc.ticker.chg24 : 0;
+  const relative = items.map(item => item.ticker.chg24 - btcChange);
+  const volumes = items.map(item => Math.log10(Math.max(1, item.ticker.quoteVol)));
+  const momentum = items.map(item => Math.max(-8, Math.min(12, item.ticker.chg24)));
+  const rank = (values, value) => values.length ? values.filter(item => item <= value).length / values.length : 0;
+  const scored = items.map(item => {
+    const ticker = item.ticker;
+    const range = ticker.high24 - ticker.low24;
+    const position = range > 0 ? (ticker.last - ticker.low24) / range : 0.5;
+    const relativeStrength24 = ticker.chg24 - btcChange;
+    const stableMomentum = ticker.chg24 >= -3 && ticker.chg24 <= 12 ? 1 : 0;
+    const positionScore = Math.max(0, 1 - Math.abs(position - 0.72) / 0.72);
+    const score = 0.38 * rank(relative, relativeStrength24)
+      + 0.32 * rank(volumes, Math.log10(Math.max(1, ticker.quoteVol)))
+      + 0.18 * rank(momentum, Math.max(-8, Math.min(12, ticker.chg24)))
+      + 0.07 * positionScore
+      + 0.05 * stableMomentum;
+    return { ...item, relativeStrength24, candScore: score };
   });
   scored.sort((a, b) => b.candScore - a.candScore);
   const picked = [];
-  const pickedSet = new Set();
-  // BTC و ETH همیشه (برای وضعیت بازار و خط پایه)
-  for (const s of scored) {
-    if ((s.symbol === btcSym || s.symbol === 'ETH') && picked.length < 2) {
-      picked.push(s); pickedSet.add(s.symbol);
+  const selected = new Set();
+  for (const symbol of [btcSym, 'ETH']) {
+    const match = scored.find(item => item.symbol === symbol);
+    if (match && picked.length < config.CANDIDATES_LIMIT) {
+      picked.push(match);
+      selected.add(symbol);
     }
   }
-  // حرکت‌های شدید را هم اجباری اضافه کن
-  for (const s of scored) {
+  for (const item of scored) {
     if (picked.length >= config.CANDIDATES_LIMIT) break;
-    if (pickedSet.has(s.symbol)) continue;
-    if (Math.abs(s.ticker.chg24 || 0) >= 8) { picked.push(s); pickedSet.add(s.symbol); }
-  }
-  // بقیه بر اساس اسکور
-  for (const s of scored) {
-    if (picked.length >= config.CANDIDATES_LIMIT) break;
-    if (!pickedSet.has(s.symbol)) { picked.push(s); pickedSet.add(s.symbol); }
+    if (!selected.has(item.symbol)) {
+      picked.push(item);
+      selected.add(item.symbol);
+    }
   }
   return picked;
 }
@@ -162,20 +157,36 @@ function computeTf(c) {
 }
 
 // ================= وضعیت کلی بازار (BTC) =================
-function marketRegime(btc1h) {
-  if (!btc1h || btc1h.length < 60) return { regime: 'neutral', fng: null, detail: 'دادهٔ BTC کافی نیست' };
-  const f = computeTf(btc1h);
-  const close = I.last(btc1h).c;
-  const ema50 = I.last(f.ema50), ema20 = I.last(f.ema20);
-  const rsiV = I.lastNonNull(f.rsi);
-  const hist = I.lastNonNull(f.macd.hist);
-  let s = 0;
-  if (close > ema50) s++;
-  if (rsiV > 48) s++;
-  if (hist > 0) s++;
-  if (I.slope(f.ema50, 5) > 0) s++;
-  const regime = s >= 3 ? 'on' : (s <= 1 ? 'off' : 'neutral');
-  return { regime, fng: null, detail: `BTC: EMA50=${fmtPrice(ema50)}, RSI=${(rsiV ?? 50).toFixed(1)}, MACD-H=${hist > 0 ? '+' : ''}${hist.toPrecision(3)}` };
+function marketRegime(btc1h, btc4h, btcTicker = null) {
+  if (!btc1h || btc1h.length < 220 || !btc4h || btc4h.length < 60) {
+    return { regime: 'unknown', fng: null, detail: 'دادهٔ کافی BTC برای تشخیص رژیم بازار وجود ندارد' };
+  }
+  const one = computeTf(btc1h);
+  const four = computeTf(btc4h);
+  const close1 = I.last(btc1h).c;
+  const close4 = I.last(btc4h).c;
+  const ema20_1 = I.last(one.ema20);
+  const ema50_1 = I.last(one.ema50);
+  const ema20_4 = I.last(four.ema20);
+  const ema50_4 = I.last(four.ema50);
+  const rsi1 = I.lastNonNull(one.rsi);
+  const hist1 = I.lastNonNull(one.macd.hist);
+  const trend1 = [close1 > ema50_1, ema20_1 > ema50_1, I.slope(one.ema50, 5) > 0, rsi1 >= 50, hist1 > 0].filter(Boolean).length;
+  const trend4 = [close4 > ema50_4, ema20_4 > ema50_4, I.slope(four.ema50, 3) > 0].filter(Boolean).length;
+  const weak1 = [close1 < ema50_1, ema20_1 < ema50_1, I.slope(one.ema50, 5) < 0, rsi1 < 48, hist1 < 0].filter(Boolean).length;
+  const weak4 = [close4 < ema50_4, ema20_4 < ema50_4, I.slope(four.ema50, 3) < 0].filter(Boolean).length;
+  const regime = trend1 >= 4 && trend4 >= 2 ? 'on' : (weak1 >= 4 && weak4 >= 2 ? 'off' : 'neutral');
+  const ret1h24 = btc1h.length > 24 ? ((close1 / btc1h[btc1h.length - 25].c) - 1) * 100 : null;
+  const ret4h24 = btc4h.length > 6 ? ((close4 / btc4h[btc4h.length - 7].c) - 1) * 100 : null;
+  const btcChg24 = btcTicker && Number.isFinite(btcTicker.chg24) ? btcTicker.chg24 : null;
+  return {
+    regime,
+    fng: null,
+    btcChg24,
+    btcRet1h24: ret1h24,
+    btcRet4h24: ret4h24,
+    detail: `BTC 1h RSI=${rsi1.toFixed(1)}، 1h trend=${trend1}/5، 4h trend=${trend4}/3`,
+  };
 }
 
 // ================= تحلیل عمیق یک ارز =================
@@ -203,13 +214,19 @@ function analyzeSymbol(u, data, ctx) {
   const adx1 = f1.adx, adx4 = f4.adx;
   const stK = I.lastNonNull(f15.stoch.k), stD = I.lastNonNull(f15.stoch.d);
   const stK1h = I.lastNonNull(f1.stoch.k), stD1h = I.lastNonNull(f1.stoch.d);
-  const volRatio = f1.volSma.length && I.last(f1.volSma) > 0 ? candle.v / I.last(f1.volSma) : null;
-  const volRatio15 = f15.volSma.length && I.last(f15.volSma) > 0 ? I.last(c15).v / I.last(f15.volSma) : null;
+  const meanPreviousVolume = candles => {
+    const values = candles.slice(-21, -1).map(item => item.v).filter(Number.isFinite);
+    return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+  };
+  const previousVolume1h = meanPreviousVolume(c1);
+  const previousVolume15m = meanPreviousVolume(c15);
+  const volRatio = previousVolume1h > 0 ? candle.v / previousVolume1h : null;
+  const volRatio15 = previousVolume15m > 0 ? I.last(c15).v / previousVolume15m : null;
   const obvDelta = I.slope(f1.obv, 10);
   const res40 = Math.max(...c1.slice(-41, -1).map(x => x.h));
   const sup10 = Math.min(...c1.slice(-10).map(x => x.l));
   const sup5 = Math.min(...c1.slice(-5).map(x => x.l));
-  const low30 = Math.min(...c1.slice(-30 * 2).map(x => x.l)); // کف ۳۰ روز (تقریبی با ۱h)
+  const low30 = c1.length >= 720 ? Math.min(...c1.slice(-720).map(item => item.l)) : null;
   const distAtr = (close - ema20_1) / atr1;
   const bbUp = I.last(f1.bb.upper), bbLo = I.last(f1.bb.lower);
   const pctB = (bbUp != null && bbUp > bbLo) ? (close - bbLo) / (bbUp - bbLo) : null;
@@ -329,7 +346,7 @@ function analyzeSymbol(u, data, ctx) {
     if (I.last(c15).c > I.last(f15.ema20) && I.slope(f15.ema20, 3) > 0) { pts += 4; rs.push('15m: قیمت بالای EMA20 صعودی'); }
     if (rsi15 != null && rsi15 > 50) { pts += 3; rs.push(`15m: RSI=${rsi15.toFixed(0)}`); }
     if (volRatio15 != null && volRatio15 >= 1.2) { pts += 3; rs.push(`15m: حجم ${volRatio15.toFixed(1)}×`); }
-    if (stK != null && stD != null && stK > stD && stK < 85) { pts += 0; }
+    if (stK != null && stD != null && stK > stD && stK < 85) { pts += 2; rs.push(`15m: استوکاستیک صعودی (K=${stK.toFixed(0)})`); }
     if (rs.length) add(Math.min(pts, 10), rs.join('؛ '));
   }
 
@@ -350,14 +367,21 @@ function analyzeSymbol(u, data, ctx) {
     if (div) add(3, 'واگرایی مثبت RSI در کف اخیر');
   }
 
-  // ۱۰) جریمه‌ها
-  if (sym !== 'BTC' && sym !== 'ETH' && ctx.regime === 'off') pen(10, 'بازار ریسک‌آف (BTC ضعیف) — جریمهٔ آلت‌کوین');
-  else if (sym !== 'BTC' && ctx.regime === 'neutral') pen(3, 'بازار خنثی (BTC بدون جهت)');
+  // ۱۰) قدرت نسبی و جریمه‌ها
+  const relativeStrength24 = Number.isFinite(t.chg24) && Number.isFinite(ctx.btcChg24) ? t.chg24 - ctx.btcChg24 : null;
+  if (relativeStrength24 != null) {
+    if (relativeStrength24 >= 5) add(6, `قدرت نسبی ۲۴ساعته نسبت به BTC: +${relativeStrength24.toFixed(1)}٪`);
+    else if (relativeStrength24 >= 2) add(3, `عملکرد بهتر از BTC در ۲۴ ساعت: +${relativeStrength24.toFixed(1)}٪`);
+    else if (relativeStrength24 <= -5) pen(8, `ضعف نسبی نسبت به BTC: ${relativeStrength24.toFixed(1)}٪`);
+    else if (relativeStrength24 <= -2) pen(4, `عملکرد ضعیف‌تر از BTC: ${relativeStrength24.toFixed(1)}٪`);
+  }
+  if (sym !== 'BTC' && sym !== 'ETH' && ctx.regime === 'off') pen(12, 'بازار ریسک‌آف؛ ورود آلت‌کوین محدود شود');
+  else if (sym !== 'BTC' && ctx.regime === 'neutral') pen(5, 'بازار خنثی؛ نیاز به تأیید قوی‌تر');
   if (rsi1 != null && rsi1 > 78) pen(6, `اشباع خرید کوتاه‌مدت (RSI=${rsi1.toFixed(0)})`);
   if (distAtr > 4) pen(8, `فاصلهٔ پارابولیک از میانگین (${distAtr.toFixed(1)}×ATR)`);
   if (ema200_1 != null && close < ema200_1) pen(6, 'قیمت زیر EMA200 در 1h (روند کلان ضعیف)');
   if ((t.chg24 || 0) < -12) pen(6, `ریزش سنگین ۲۴ساعته (${fmtPct(t.chg24)})`);
-  if (close <= low30 * 1.002) pen(12, 'قیمت روی کف ۳۰ روزه — ریسک ادامهٔ ریزش');
+  if (low30 != null && close <= low30 * 1.002) pen(12, 'قیمت نزدیک کف واقعی ۳۰ روزه — ریسک ادامهٔ ریزش');
 
   score = Math.max(0, Math.min(100, Math.round(score)));
 
@@ -365,7 +389,7 @@ function analyzeSymbol(u, data, ctx) {
   const setup = detectSetup({ close, res40, volRatio, rsi1, stK: stK1h, stD: stD1h, atr1, ema20_1, ema50_1, adx1, pullbackDepth, cInfo1, hh, hl, f1 });
 
   // ================= سطوح معامله (روی کندل ۱۵ دقیقه — نزدیک قیمت واقعی اجرا) =================
-  const levels = buildLevels15m(data);
+  const levels = buildLevels15m(data, t.last);
   if (!levels) return null; // ستاپ بدون حد ضرر/تارگت منطقی → بی‌ارزش
 
   return {
@@ -381,7 +405,7 @@ function analyzeSymbol(u, data, ctx) {
       rsi1, rsi15, volRatio, quoteVol: t.quoteVol, chg24: t.chg24, atr1,
       distFromEma20Atr: distAtr, adx1: adx1 ? adx1.adx : null,
       price: close, price24hHigh: t.high24, price24hLow: t.low24,
-      regime: ctx.regime, fng: ctx.fng,
+      regime: ctx.regime, fng: ctx.fng, relativeStrength24,
       multiTfAligned: (close > ema20_4 || close > ema50_4) && close > ema20_1 && I.last(c15).c > I.last(f15.ema20),
     },
   };
@@ -391,54 +415,73 @@ function analyzeSymbol(u, data, ctx) {
 // ورود/حدضرر/تارگت روی کندل ۱۵ دقیقه محاسبه می‌شوند (نه 1h) تا نزدیک قیمت‌های واقعی اجرا باشند؛
 // تایم‌فریم‌های بالاتر فقط جهت و امتیاز را تعیین می‌کنند.
 const S15 = {
-  res: 48,   // مقاومت: سقف ۴۸ کندل 15m (۱۲ ساعت اخیر)
-  sup: 24,   // حمایت کوتاه‌مدت: کف ۲۴ کندل 15m (۶ ساعت اخیر)
-  sup5: 8,   // کف ۸ کندل 15m (۲ ساعت اخیر)
-  swing: 96, // موج ساختاری: ۹۶ کندل 15m (۲۴ ساعت اخیر)
-  atrMultSl: 1.6,  // حدضرر = حداکثر فاصله ۱.۶×ATR(15m)
-  atrMultTgt: 3.5, // تارگت = حداقل ۳.۵×ATR(15m) (درصدمای سالم و قابل‌دستیابی در ۲۴h)
+  res: 48,
+  sup: 24,
+  swing: 96,
+  minStopAtr: 0.9,
+  maxStopAtr: 3.5,
+  minRR: 1.8,
+  maxTargetRR: 3,
 };
 
-function buildLevels15m(data) {
-  const c15 = data && data['15m'];
-  if (!c15 || c15.length < S15.swing + 10) return null;
-  const closes15 = c15.map(x => x.c);
-  const atr15 = I.atrSeries(c15, 14);
-  const a15 = I.lastNonNull(atr15);
-  if (!(a15 > 0)) return null;
-  const last = c15[c15.length - 1];
-  const close = last.c;
-
-  // سقف/کف‌های اخیر روی کندل ۱۵ دقیقه (کندل جاری را کنار می‌گذاریم)
-  const res15 = Math.max(...c15.slice(-S15.res - 1, -1).map(x => x.h));
-  const sup15 = Math.min(...c15.slice(-S15.sup - 1, -1).map(x => x.l));
-  const sup5_15 = Math.min(...c15.slice(-S15.sup5).map(x => x.l));
-  const swingHigh = Math.max(...c15.slice(-S15.swing).map(x => x.h));
-  const swingLow = Math.min(...c15.slice(-S15.swing).map(x => x.l));
-
-  // ورود: بازهٔ جاری ۱۵ دقیقه‌ای ± ۰.۳×ATR — قیمت در همین محدوده شروع می‌شود
-  const entryLow = Math.max(swingLow, close - 0.3 * a15);
-  const entryHigh = Math.min(swingHigh * 1.002, close + 0.3 * a15);
-  if (!(entryHigh > entryLow)) return null;
-  const entry = (entryLow + entryHigh) / 2;
-  // حدضرر زیر کف‌های 15m — حداکثر ۱.۶×ATR دورتر
-  const sl = Math.max(Math.min(sup15, sup5_15, entry - 1.6 * a15), entry - S15.atrMultSl * a15);
-  if (!(sl > 0) || sl >= entry) return null;
+function buildLevels15m(data, currentPrice = null) {
+  const candles = data && data['15m'];
+  if (!candles || candles.length < S15.swing + 10) return null;
+  const atrValue = I.atr(candles, 14);
+  if (!(atrValue > 0)) return null;
+  const last = candles[candles.length - 1];
+  const referencePrice = Number.isFinite(currentPrice) && currentPrice > 0 ? currentPrice : last.c;
+  if (Math.abs(referencePrice - last.c) > atrValue * 0.75) return null;
+  const previous = candles.slice(0, -1);
+  const resistanceBars = previous.slice(-S15.res);
+  const supportBars = previous.slice(-S15.sup);
+  const swingBars = previous.slice(-S15.swing);
+  const resistance = Math.max(...resistanceBars.map(item => item.h));
+  const support = Math.min(...supportBars.map(item => item.l));
+  const swingLow = Math.min(...swingBars.map(item => item.l));
+  const entryLow = Math.max(swingLow, referencePrice - 0.15 * atrValue);
+  const entryHigh = referencePrice + 0.05 * atrValue;
+  if (!(entryLow > 0 && entryHigh > entryLow)) return null;
+  const entry = entryHigh;
+  const structuralStop = support - 0.15 * atrValue;
+  const sl = Math.min(structuralStop, entry - S15.minStopAtr * atrValue);
   const risk = entry - sl;
-  if (!(risk > 0)) return null;
-
-  // تارگت: سقف ساختاری اخیر، حداقل ۳.۵×ATR و حداکثر +۸٪ (قابل‌دستیابی در افق ۲۴h)
-  let target = Math.max(res15, entry + S15.atrMultTgt * a15);
+  const riskAtr = risk / atrValue;
+  if (!(risk > 0) || riskAtr > S15.maxStopAtr || risk / entry > 0.045) return null;
+  let target = entry + 2.2 * risk;
+  if (resistance > entry) {
+    const structuralTarget = resistance - 0.05 * atrValue;
+    if (structuralTarget - entry < S15.minRR * risk) return null;
+    target = Math.min(structuralTarget, entry + S15.maxTargetRR * risk);
+  }
   target = Math.min(target, entry * 1.08);
-  const tgtPct = ((target - entry) / entry) * 100;
-  if (tgtPct < 0.8) return null; // تارگت نزدیک‌تر از ۰.۸٪ → ستاپ بی‌ارزش
-
+  const rr = (target - entry) / risk;
+  if (!(target > entry) || rr < S15.minRR) return null;
+  const targetPct = ((target - entry) / entry) * 100;
   const slPct = ((sl - entry) / entry) * 100;
+  const tp1 = entry + 1.8 * risk;
+  const tp2 = entry + 2.4 * risk;
+  const tp3 = target;
   return {
-    entry, entryLow, entryHigh, sl, risk,
-    target, targetPct: tgtPct,
-    rr: (target - entry) / risk,
-    slPct, atr15: a15, res15, sup15,
+    entry,
+    entryLow,
+    entryHigh,
+    sl,
+    risk,
+    target,
+    targetPct,
+    tp1,
+    tp2,
+    tp3,
+    tp1Pct: ((tp1 - entry) / entry) * 100,
+    tp2Pct: ((tp2 - entry) / entry) * 100,
+    tp3Pct: targetPct,
+    rr,
+    slPct,
+    atr15: atrValue,
+    res15: resistance,
+    sup15: support,
+    riskAtr,
   };
 }
 

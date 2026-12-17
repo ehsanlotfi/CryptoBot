@@ -7,7 +7,7 @@
 
 const config = require('./config');
 
-const INTERVAL_SEC = { '15m': 900, '1h': 3600, '4h': 14400 };
+const INTERVAL_SEC = { '5m': 300, '15m': 900, '1h': 3600, '4h': 14400 };
 const PROVIDER_ORDER = ['binance', 'bybit', 'okx', 'gate', 'kucoin'];
 const TF = ['15m', '1h', '4h'];
 
@@ -34,11 +34,11 @@ async function jfetch(url, opts = {}, timeout = config.HTTP_TIMEOUT_MS) {
       const ra = Number(res.headers.get('retry-after'));
       if (Number.isFinite(ra) && ra > 0) lastErr.retryAfterMs = Math.min(ra * 1000, 5000);
     } catch (e) {
-      lastErr = e; // timeout (AbortError) یا خطای شبکه → retryable نیست و فوراً می‌پرد به صرافی بعدی
+      lastErr = e;
     } finally {
       clearTimeout(timer);
     }
-    const retryable = lastErr && (lastErr.status === 429 || (lastErr.status >= 500 && lastErr.status < 600));
+    const retryable = lastErr && (lastErr.status === 429 || (lastErr.status >= 500 && lastErr.status < 600) || !lastErr.status);
     if (!retryable || attempt === 3) throw lastErr;
     await sleep(lastErr.retryAfterMs || 1200 * attempt);
   }
@@ -177,17 +177,22 @@ const PAIR_FN = {
   kucoin: (b, q) => `${b}-${q}`,
 };
 const IV_MAP = {
-  binance: { '15m': '15m', '1h': '1h', '4h': '4h' },
-  bybit: { '15m': '15', '1h': '60', '4h': '240' },
-  okx: { '15m': '15m', '1h': '1H', '4h': '4H' },
-  gate: { '15m': '15m', '1h': '1h', '4h': '4h' },
-  kucoin: { '15m': '15min', '1h': '1hour', '4h': '4hour' },
+  binance: { '5m': '5m', '15m': '15m', '1h': '1h', '4h': '4h' },
+  bybit: { '5m': '5', '15m': '15', '1h': '60', '4h': '240' },
+  okx: { '5m': '5m', '15m': '15m', '1h': '1H', '4h': '4H' },
+  gate: { '5m': '5m', '15m': '15m', '1h': '1h', '4h': '4h' },
+  kucoin: { '5m': '5min', '15m': '15min', '1h': '1hour', '4h': '4hour' },
 };
 
 function cleanRows(rows) {
-  return rows
-    .map(r => ({ t: Math.round(r.t), o: r.o, h: r.h, l: r.l, c: r.c, v: r.v }))
-    .filter(r => [r.t, r.o, r.h, r.l, r.c, r.v].every(Number.isFinite) && r.h >= r.l && r.h > 0 && r.c > 0 && r.v >= 0);
+  const unique = new Map();
+  for (const raw of Array.isArray(rows) ? rows : []) {
+    const row = { t: Math.round(raw.t), o: raw.o, h: raw.h, l: raw.l, c: raw.c, v: raw.v };
+    if (![row.t, row.o, row.h, row.l, row.c, row.v].every(Number.isFinite)) continue;
+    if (!(row.o > 0 && row.h >= row.l && row.h > 0 && row.l > 0 && row.c > 0 && row.v >= 0)) continue;
+    unique.set(row.t, row);
+  }
+  return [...unique.values()].sort((a, b) => a.t - b.t);
 }
 
 async function klinesBinance(pair, iv, limit) {
@@ -198,13 +203,13 @@ async function klinesBinance(pair, iv, limit) {
 async function klinesBybit(pair, iv, limit) {
   const d = await jfetch(`https://api.bybit.com/v5/market/kline?category=spot&symbol=${pair}&interval=${iv}&limit=${limit}`);
   const rows = (d.result && d.result.list) || [];
-  return cleanRows(rows.map(r => ({ t: +r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[5] }))).reverse();
+  return cleanRows(rows.map(r => ({ t: +r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[5] })));
 }
 
 async function klinesOkx(pair, iv, limit) {
   const d = await jfetch(`https://www.okx.com/api/v5/market/candles?instId=${pair}&bar=${iv}&limit=${Math.min(limit, 300)}`);
   const rows = d.data || [];
-  return cleanRows(rows.map(r => ({ t: +r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[5] }))).reverse();
+  return cleanRows(rows.map(r => ({ t: +r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[5] })));
 }
 
 async function klinesGate(pair, iv, limit) {
@@ -219,7 +224,7 @@ async function klinesKucoin(pair, iv, limit, tf) {
   const d = await jfetch(`https://api.kucoin.com/api/v1/market/candles?type=${iv}&symbol=${pair}&startAt=${start}&endAt=${end}`);
   const rows = d.data || [];
   // ترتیب فیلدهای KuCoin: [ts, open, close, high, low, baseVol, quoteVol] (نزولی)
-  return cleanRows(rows.slice(0, limit).map(r => ({ t: +r[0] * 1000, o: +r[1], h: +r[3], l: +r[4], c: +r[2], v: +r[5] }))).reverse();
+  return cleanRows(rows.slice(0, limit).map(r => ({ t: +r[0] * 1000, o: +r[1], h: +r[3], l: +r[4], c: +r[2], v: +r[5] }))); 
 }
 
 const KLINES_FN = { binance: klinesBinance, bybit: klinesBybit, okx: klinesOkx, gate: klinesGate, kucoin: klinesKucoin };
@@ -244,7 +249,9 @@ async function getKlines(provider, base, quote, tf, limit) {
     throw new Error(`klines ${pair}@${tf} ناموفق: ${e.message}`);
   }
   if (!candles || candles.length < 30) throw new Error(`کندل کافی نیست (${candles ? candles.length : 0})`);
-  return dropUnclosed(candles, tf);
+  const closed = dropUnclosed(candles, tf);
+  if (closed.length < 30) throw new Error(`کندل بسته‌شدهٔ کافی نیست (${closed.length})`);
+  return closed;
 }
 
 // ---------- اجرای موازی با محدودیت همروندی ----------
@@ -281,5 +288,5 @@ async function getFearGreed() {
 module.exports = {
   PROVIDER_ORDER, TF, INTERVAL_SEC,
   getTopCoins, getTickers, getKlines, mapLimit, getFearGreed,
-  jfetch, sleep,
+  jfetch, sleep, cleanRows,
 };

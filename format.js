@@ -48,6 +48,6 @@ const SETUP_FA = {
 
 const TF_FA = { '15m': '۱۵ دقیقه', '1h': '۱ ساعت', '4h': '۴ ساعت' };
 
-const REGIME_FA = { on: 'صعودی (ریسک‌آن)', neutral: 'خنثی', off: 'ضعیف (ریسک‌آف)' };
+const REGIME_FA = { on: 'صعودی (ریسک‌آن)', neutral: 'خنثی', off: 'ضعیف (ریسک‌آف)', unknown: 'نامشخص' };
 
 module.exports = { fmtPrice, fmtNum, fmtUsd, fmtPct, escapeHtml, SETUP_FA, TF_FA, REGIME_FA };

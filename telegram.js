@@ -247,4 +247,50 @@ function buildPredictionsMessage(preds) {
   return rows.length ? rows.join('\n') : '';
 }
 
-module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage, parseChatCandidates, parseChatIds, discoverChatId, buildReviewMessage, buildPredictionsMessage };
+function buildCycleMessage(data) {
+  const lines = [];
+  const regime = REGIME_FA[data.regime] || (data.regime === 'unknown' ? 'نامشخص؛ صدور سیگنال متوقف' : data.regime || '—');
+  lines.push('<b>CryptoBot | گزارش اسکن ۱۵ دقیقه‌ای</b>');
+  lines.push(`زمان: ${escapeHtml(data.timestamp || new Date().toISOString())}`);
+  lines.push(`صرافی: <b>${escapeHtml(data.provider || '—')}</b> | رژیم BTC: <b>${escapeHtml(regime)}</b>`);
+  lines.push(`بازار: ${data.topN || 0} ارز | جفت‌ارز: ${data.matchedPairs || 0} | تحلیل موفق: ${data.analyzed || 0}`);
+  if (data.fng && Number.isFinite(data.fng.value)) lines.push(`ترس و طمع: ${data.fng.value} (${escapeHtml(data.fng.label || '')})`);
+  if (data.regimeDetail) lines.push(`<i>${escapeHtml(data.regimeDetail)}</i>`);
+  lines.push('');
+  if (data.predictions && data.predictions.length) {
+    lines.push('<b>پیشنهادهای جدید</b>');
+    for (const prediction of data.predictions.slice(0, 5)) {
+      const wr = Number.isFinite(prediction.winrate) ? `${prediction.winrate.toFixed(1)}٪ (${prediction.winrateN} نمونه؛ ${escapeHtml(prediction.winrateScope || 'نماد')})` : `دادهٔ کافی نیست (${prediction.winrateN || 0} نمونه)`;
+      lines.push(`<b>${escapeHtml(prediction.symbol)}</b> | امتیاز ${prediction.score}/100 | ${escapeHtml(SETUP_FA[prediction.setup] || prediction.setup)} | WR: ${wr}`);
+      lines.push(`ورود ${fmtPrice(prediction.entryLow)}–${fmtPrice(prediction.entryHigh)} | هدف ${fmtPrice(prediction.target)} (+${prediction.targetPct.toFixed(2)}٪) | حدضرر ${fmtPrice(prediction.sl)} (${prediction.slPct.toFixed(2)}٪) | R/R ${prediction.rr.toFixed(2)}`);
+    }
+  } else {
+    lines.push('<b>پیشنهاد جدیدی در این اسکن تأیید نشد.</b>');
+  }
+  if (data.evaluated && data.evaluated.length) {
+    const labels = { hit: 'هدف', miss: 'حدضرر', ambiguous: 'برخورد مبهم در یک کندل (محاسبهٔ محافظه‌کارانه)', expired: 'منقضی بدون ورود', timeout: 'خروج زمانی', unresolved: 'نتیجه نامشخص؛ دادهٔ خروج کافی نبود' };
+    lines.push('');
+    lines.push('<b>نتایج بسته‌شده</b>');
+    for (const item of data.evaluated.slice(0, 10)) {
+      const pnl = Number.isFinite(item.netReturnPct) ? ` | بازده خالص تخمینی ${item.netReturnPct.toFixed(2)}٪` : '';
+      lines.push(`${escapeHtml(item.symbol)}: ${labels[item.status] || item.status}${pnl}`);
+    }
+  }
+  const pendingItems = data.pending || [];
+  const pending = pendingItems.slice(0, 8);
+  lines.push('');
+  lines.push(`<b>پیش‌بینی‌های باز:</b> ${pendingItems.length}${pendingItems.length > pending.length ? ' مورد نمایش محدود شد' : ''}`);
+  if (pending.length) lines.push(pending.map(item => escapeHtml(item.symbol)).join('، '));
+  if (data.errors && data.errors.length) {
+    lines.push('');
+    lines.push('<b>هشدارهای اجرا</b>');
+    for (const error of data.errors.slice(0, 3)) lines.push(`• ${escapeHtml(error)}`);
+  }
+  lines.push('');
+  lines.push('این گزارش خروجی الگوریتم است؛ قبل از معامله، قیمت و شرایط اجرای سفارش را بررسی کنید.');
+  let message = lines.join('\n');
+  if (message.length > 3900) message = `${message.slice(0, 3850)}\n…`;
+  return message;
+}
+
+module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage, parseChatCandidates, parseChatIds, discoverChatId, buildReviewMessage, buildPredictionsMessage, buildCycleMessage };

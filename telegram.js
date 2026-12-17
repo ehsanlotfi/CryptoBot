@@ -231,11 +231,19 @@ function buildReviewMessage(tracked) {
   return rows.length ? rows.join('\n') : '';
 }
 
-// باکس ۲: پیش‌بینی‌های جدید — «SYMBOL | ورود | تارگت (%) | حدضرر(%)» — همهٔ قیمت‌ها تتر
+// درصد اعشاری هوشمند: عدد صحیح بدون اعشار، وگرنه یک رقم اعشار
+function pctSmart(v) {
+  if (!Number.isFinite(v)) return '—';
+  const r = Math.round(v * 10) / 10;
+  return Number.isInteger(r) ? String(r) : r.toFixed(1);
+}
+
+// باکس ۲: پیش‌بینی‌های جدید — «SYMBOL | winrate | ورود | تارگت (%) | حدضرر(%)» — پارامتر دوم = وین‌ریت تاریخی ارز
+// winrate برحسب درصد (مثلاً 67 یا 62.5)؛ بدون سابقه → «new». همهٔ قیمت‌ها تتر.
 function buildPredictionsMessage(preds) {
   const rows = (preds || [])
     .filter(p => p && p.symbol && Number.isFinite(p.target) && Number.isFinite(p.sl))
-    .map(p => `${p.symbol} | ${fmtPrice(p.entryLow)}-${fmtPrice(p.entryHigh)} | ${fmtPrice(p.target)} (${Math.round(p.targetPct)}%) | ${fmtPrice(p.sl)}(${Math.abs(Math.round(p.slPct))}%)`);
+    .map(p => `${p.symbol} | ${Number.isFinite(p.winrate) ? pctSmart(p.winrate) + '%' : 'new'} | ${fmtPrice(p.entryLow)}-${fmtPrice(p.entryHigh)} | ${fmtPrice(p.target)} (${pctSmart(p.targetPct)}%) | ${fmtPrice(p.sl)}(${pctSmart(Math.abs(p.slPct))}%)`);
   return rows.length ? rows.join('\n') : '';
 }
 

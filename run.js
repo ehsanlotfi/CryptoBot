@@ -12,7 +12,7 @@ const { runScan } = require('./scan');
 const REGIME_FA = { on: 'صعودی (ریسک‌آن)', neutral: 'خنثی', off: 'ضعیف (ریسک‌آف)' };
 
 // نسخهٔ بات — در لاگ و Summary چاپ می‌شود تا مطمئن شوید آخرین کد روی گیت‌هاب دیپلوی شده است
-const BOT_VERSION = '3.0';
+const BOT_VERSION = '3.1';
 
 // نوع تریگر این اجرا — از scan.yml با env RUN_EVENT می‌آید (schedule یا workflow_dispatch)
 // برای عیب‌یابی: اگر در اجراهای بعدی «نوع اجرا» فقط «دستی» باشد یعنی cron هنوز نریخته است
@@ -60,11 +60,11 @@ function writePreferredProvider(p) {
     L.push(`- **وضعیت بازار (BTC):** ${REGIME_FA[result.regime] || result.regime || '—'}${result.fng ? ` | ترس‌و‌طمع: **${result.fng.value}** (${result.fng.label})` : ''}`);
     L.push('');
     if (result.predictions.length) {
-      L.push('### 🎯 پیش‌بینی‌های جدید (باکس ۲ تلگرام)');
+      L.push('### 🎯 پیش‌بینی‌های جدید (باکس ۲ تلگرام — سطوح از کندل ۱۵ دقیقه)');
       L.push('');
-      L.push('| ارز | امتیاز | ورود (USDT) | تارگت | حد ضرر |');
-      L.push('|---|---|---|---|---|');
-      for (const p of result.predictions) L.push(`| **${p.symbol}** | ${p.score}/100 | ${p.entryLow}-${p.entryHigh} | ${p.target} (+${Math.round(p.targetPct)}%) | ${p.sl} (-${Math.abs(Math.round(p.slPct))}%) |`);
+      L.push('| ارز | امتیاز | وین‌ریت | ورود (USDT) | تارگت | حد ضرر |');
+      L.push('|---|---|---|---|---|---|');
+      for (const p of result.predictions) L.push(`| **${p.symbol}** | ${p.score}/100 | ${Number.isFinite(p.winrate) ? Math.round(p.winrate) + '%' : 'new'} | ${p.entryLow}-${p.entryHigh} | ${p.target} (+${Math.round(p.targetPct)}%) | ${p.sl} (-${Math.abs(Math.round(p.slPct))}%) |`);
     } else {
       L.push('⚪ هیچ ارزی به آستانهٔ winrate 50% نرسید — پیش‌بینی جدیدی ساخته نشد.');
     }

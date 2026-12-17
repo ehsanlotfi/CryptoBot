@@ -41,6 +41,7 @@ const config = {
   PREDICTION_THRESHOLD: num('PREDICTION_THRESHOLD', 50),     // امتیاز >= 50 → پیش‌بینی
   PREDICTION_COUNT: num('PREDICTION_COUNT', 5),              // حداکثر ۵ پیش‌بینی در هر اجرا
   PREDICTION_MAX_TRACKED: num('PREDICTION_MAX_TRACKED', 15), // سقف pendingهای نگهداری‌شده
+  PREDICTION_TTL_HOURS: num('PREDICTION_TTL_HOURS', 24),     // افق هر پیش‌بینی؛ بعد از آن Miss (منقضی) می‌شود
 
   // جلوگیری از تکرار
   COOLDOWN_HOURS: num('COOLDOWN_HOURS', 4),

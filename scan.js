@@ -96,15 +96,20 @@ async function runScan(opts = {}) {
       }
     }
     const priceOf = (sym) => priceMap.get(sym);
-    const { evaluated, stillPending } = evaluatePredictions(state.getPredictions(), priceOf);
+    const nowMs = Date.now();
+    const ttlMs = config.PREDICTION_TTL_HOURS * 3600 * 1000;
+    const stats = state.getPredStats(); // آمار hit/miss تاریخی هر ارز
+    const { evaluated, stillPending, statUpdates } = evaluatePredictions(state.getPredictions(), priceOf, nowMs, ttlMs);
+    for (const u of statUpdates) updatePredStats(stats, u.symbol, u.status);
     const pendingSymbols = stillPending.map(p => p.symbol);
-    const newPreds = selectPredictions(analyzed, pendingSymbols, config.PREDICTION_THRESHOLD, config.PREDICTION_COUNT);
+    const newPreds = selectPredictions(analyzed, pendingSymbols, config.PREDICTION_THRESHOLD, config.PREDICTION_COUNT, stats, nowMs, ttlMs);
     // ادغام + سقف نگهداری (قدیمی‌ترین pendingها حذف می‌شوند)
     let tracked = [...stillPending, ...newPreds];
     if (tracked.length > config.PREDICTION_MAX_TRACKED) tracked = tracked.slice(tracked.length - config.PREDICTION_MAX_TRACKED);
     state.setPredictions(tracked);
+    state.setPredStats(stats);
     result.predictions = newPreds;
-    result.reviewEvaluated = evaluated.map(p => `${p.symbol}:${p.status === 'hit' ? 'Hit' : 'Miss'}`);
+    result.reviewEvaluated = evaluated.map(p => `${p.symbol}:${p.status === 'hit' ? 'Hit' : 'Miss'}${p.expired ? '(منقضی)' : ''}`);
     if (evaluated.length) log(`ارزیابی پیش‌بینی‌ها: ${result.reviewEvaluated.join(', ')}`);
     log(`پیش‌بینی‌های جدید (${newPreds.length}): ${newPreds.map(p => p.symbol).join(', ') || '—'}`);
 
@@ -149,21 +154,45 @@ async function runScan(opts = {}) {
 }
 
 // ---------- توابع خالص پیش‌بینی (قابل تست) ----------
-// ارزیابی pendingها با آخرین قیمت: اول حد ضرر (محافظه‌کارانه)، بعد تارگت
-function evaluatePredictions(tracked, priceOf) {
-  const evaluated = [], stillPending = [];
-  for (const p of (tracked || []).filter(x => x && x.status === 'pending')) {
+// چرخهٔ هر پیش‌بینی: pending → (قیمت به بازهٔ ورود برسد → entered) → Hit (تارگت) / Miss (حدضرر یا انقضا)
+// قواعد ضد «همه pending ماندن»: ① تا قیمت به بازهٔ ورود نزده باشد شمرده نمی‌شود؛ ② هر پیش‌بینی حداکثر
+// PREDICTION_TTL_HOURS ساعت عمر دارد — بعد از آن Miss (منقضی) می‌شود و جایش برای پیش‌بینی تازه آزاد می‌شود.
+function evaluatePredictions(tracked, priceOf, nowMs = Date.now(), ttlMs = 24 * 3600 * 1000) {
+  const evaluated = [], stillPending = [], statUpdates = [];
+  for (const raw of (tracked || []).filter(x => x && x.status === 'pending')) {
+    const p = { ...raw, entered: !!raw.entered, createdAt: raw.createdAt || nowMs, expiresAt: raw.expiresAt || (raw.createdAt || nowMs) + ttlMs };
+    const expired = nowMs > p.expiresAt;
     const price = priceOf(p.symbol);
-    if (!Number.isFinite(price)) { stillPending.push(p); continue; }
-    if (price <= p.sl) { evaluated.push({ ...p, status: 'miss' }); continue; }
-    if (price >= p.target) { evaluated.push({ ...p, status: 'hit' }); continue; }
+    if (Number.isFinite(price) && !p.entered && price >= p.entryLow && price <= p.entryHigh) {
+      p.entered = true; // قیمت به بازهٔ ورود خورد — از اینجا معامله فعال است
+    }
+    if (Number.isFinite(price) && p.entered) {
+      if (price <= p.sl) { evaluated.push({ ...p, status: 'miss' }); statUpdates.push({ symbol: p.symbol, status: 'miss' }); continue; } // حدضرر اول — محافظه‌کارانه
+      if (price >= p.target) { evaluated.push({ ...p, status: 'hit' }); statUpdates.push({ symbol: p.symbol, status: 'hit' }); continue; }
+    }
+    if (expired) { evaluated.push({ ...p, status: 'miss', expired: true }); statUpdates.push({ symbol: p.symbol, status: 'miss' }); continue; } // انقضای افق ۲۴ ساعته
     stillPending.push(p);
   }
-  return { evaluated, stillPending };
+  return { evaluated, stillPending, statUpdates };
+}
+
+// وین‌ریت تاریخی هر ارز از آمار Hit/Miss — بدون سابقه → null (در باکس «new» نمایش داده می‌شود)
+function winrateFromStats(stats, symbol) {
+  const s = stats && stats[symbol];
+  if (!s || !((s.hit + s.miss) > 0)) return null;
+  return (s.hit / (s.hit + s.miss)) * 100;
+}
+
+// به‌روزرسانی آمار وین‌ریت هر ارز (hit/miss تعداد کل)
+function updatePredStats(stats, symbol, status) {
+  if (!stats || (status !== 'hit' && status !== 'miss')) return stats;
+  const s = stats[symbol] || (stats[symbol] = { hit: 0, miss: 0 });
+  s[status]++;
+  return stats;
 }
 
 // انتخاب پیش‌بینی‌های جدید: امتیاز >= آستانه (winrate هدف 50%)، بدون نمونهٔ pending تکراری، اولویت امتیاز بالاتر
-function selectPredictions(scored, pendingSymbols, threshold, count) {
+function selectPredictions(scored, pendingSymbols, threshold, count, stats, nowMs = Date.now(), ttlMs = 24 * 3600 * 1000) {
   const taken = new Set(pendingSymbols || []);
   return (scored || [])
     .filter(s => s && s.levels && Number.isFinite(s.score) && s.score >= threshold && !taken.has(s.symbol))
@@ -172,11 +201,13 @@ function selectPredictions(scored, pendingSymbols, threshold, count) {
     .map(s => ({
       symbol: s.symbol,
       entryLow: s.levels.entryLow, entryHigh: s.levels.entryHigh,
-      target: s.levels.tp1, targetPct: s.levels.tp1Pct,
+      target: s.levels.target, targetPct: s.levels.targetPct,
       sl: s.levels.sl, slPct: s.levels.slPct,
       score: s.score,
-      status: 'pending',
+      winrate: winrateFromStats(stats, s.symbol),
+      status: 'pending', entered: false,
+      createdAt: nowMs, expiresAt: nowMs + ttlMs,
     }));
 }
 
-module.exports = { runScan, evaluatePredictions, selectPredictions };
+module.exports = { runScan, evaluatePredictions, selectPredictions, winrateFromStats, updatePredStats };

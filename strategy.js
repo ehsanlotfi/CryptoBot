@@ -364,9 +364,9 @@ function analyzeSymbol(u, data, ctx) {
   // ================= نوع ستاپ =================
   const setup = detectSetup({ close, res40, volRatio, rsi1, stK: stK1h, stD: stD1h, atr1, ema20_1, ema50_1, adx1, pullbackDepth, cInfo1, hh, hl, f1 });
 
-  // ================= سطوح معامله =================
-  const levels = buildLevels(setup, { close, res40, sup10, sup5, atr1, t });
-  if (!levels) return null; // حد ضرر منطقی نداریم → سیگنال بی‌ارزش
+  // ================= سطوح معامله (روی کندل ۱۵ دقیقه — نزدیک قیمت واقعی اجرا) =================
+  const levels = buildLevels15m(data);
+  if (!levels) return null; // ستاپ بدون حد ضرر/تارگت منطقی → بی‌ارزش
 
   return {
     symbol: sym,
@@ -384,6 +384,61 @@ function analyzeSymbol(u, data, ctx) {
       regime: ctx.regime, fng: ctx.fng,
       multiTfAligned: (close > ema20_4 || close > ema50_4) && close > ema20_1 && I.last(c15).c > I.last(f15.ema20),
     },
+  };
+}
+
+// ================= ساختار ۱۵ دقیقه‌ای (سطوح معامله از کندل‌های 15m) =================
+// ورود/حدضرر/تارگت روی کندل ۱۵ دقیقه محاسبه می‌شوند (نه 1h) تا نزدیک قیمت‌های واقعی اجرا باشند؛
+// تایم‌فریم‌های بالاتر فقط جهت و امتیاز را تعیین می‌کنند.
+const S15 = {
+  res: 48,   // مقاومت: سقف ۴۸ کندل 15m (۱۲ ساعت اخیر)
+  sup: 24,   // حمایت کوتاه‌مدت: کف ۲۴ کندل 15m (۶ ساعت اخیر)
+  sup5: 8,   // کف ۸ کندل 15m (۲ ساعت اخیر)
+  swing: 96, // موج ساختاری: ۹۶ کندل 15m (۲۴ ساعت اخیر)
+  atrMultSl: 1.6,  // حدضرر = حداکثر فاصله ۱.۶×ATR(15m)
+  atrMultTgt: 3.5, // تارگت = حداقل ۳.۵×ATR(15m) (درصدمای سالم و قابل‌دستیابی در ۲۴h)
+};
+
+function buildLevels15m(data) {
+  const c15 = data && data['15m'];
+  if (!c15 || c15.length < S15.swing + 10) return null;
+  const closes15 = c15.map(x => x.c);
+  const atr15 = I.atrSeries(c15, 14);
+  const a15 = I.lastNonNull(atr15);
+  if (!(a15 > 0)) return null;
+  const last = c15[c15.length - 1];
+  const close = last.c;
+
+  // سقف/کف‌های اخیر روی کندل ۱۵ دقیقه (کندل جاری را کنار می‌گذاریم)
+  const res15 = Math.max(...c15.slice(-S15.res - 1, -1).map(x => x.h));
+  const sup15 = Math.min(...c15.slice(-S15.sup - 1, -1).map(x => x.l));
+  const sup5_15 = Math.min(...c15.slice(-S15.sup5).map(x => x.l));
+  const swingHigh = Math.max(...c15.slice(-S15.swing).map(x => x.h));
+  const swingLow = Math.min(...c15.slice(-S15.swing).map(x => x.l));
+
+  // ورود: بازهٔ جاری ۱۵ دقیقه‌ای ± ۰.۳×ATR — قیمت در همین محدوده شروع می‌شود
+  const entryLow = Math.max(swingLow, close - 0.3 * a15);
+  const entryHigh = Math.min(swingHigh * 1.002, close + 0.3 * a15);
+  if (!(entryHigh > entryLow)) return null;
+  const entry = (entryLow + entryHigh) / 2;
+  // حدضرر زیر کف‌های 15m — حداکثر ۱.۶×ATR دورتر
+  const sl = Math.max(Math.min(sup15, sup5_15, entry - 1.6 * a15), entry - S15.atrMultSl * a15);
+  if (!(sl > 0) || sl >= entry) return null;
+  const risk = entry - sl;
+  if (!(risk > 0)) return null;
+
+  // تارگت: سقف ساختاری اخیر، حداقل ۳.۵×ATR و حداکثر +۸٪ (قابل‌دستیابی در افق ۲۴h)
+  let target = Math.max(res15, entry + S15.atrMultTgt * a15);
+  target = Math.min(target, entry * 1.08);
+  const tgtPct = ((target - entry) / entry) * 100;
+  if (tgtPct < 0.8) return null; // تارگت نزدیک‌تر از ۰.۸٪ → ستاپ بی‌ارزش
+
+  const slPct = ((sl - entry) / entry) * 100;
+  return {
+    entry, entryLow, entryHigh, sl, risk,
+    target, targetPct: tgtPct,
+    rr: (target - entry) / risk,
+    slPct, atr15: a15, res15, sup15,
   };
 }
 
@@ -455,5 +510,5 @@ function buildLevels(setup, v) {
 
 module.exports = {
   buildUniverse, preselectCandidates, computeTf, marketRegime,
-  analyzeSymbol, detectSetup, buildLevels, isExcluded, TF,
+  analyzeSymbol, detectSetup, buildLevels, buildLevels15m, S15, isExcluded, TF,
 };

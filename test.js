@@ -125,37 +125,59 @@ function approx(a, b, eps = 1e-6) {
   assert.ok(ci.closePos > 0.5);
 }
 
-// ۱۳) پیش‌بینی‌ها: ارزیابی Hit/Miss/Pending با آخرین قیمت‌ها
+// ۱۳) پیش‌بینی‌ها: چرخهٔ pending → entered → Hit/Miss + انقضای TTL + گیت ورود
 {
-  const { evaluatePredictions } = require('./scan');
-  const prices = { BTC: 50000, XRP: 0.5, ETH: 2400 }; // SOL قیمت ندارد → pending می‌ماند
+  const { evaluatePredictions, winrateFromStats, updatePredStats } = require('./scan');
+  const DAY = 24 * 3600 * 1000;
+  const now = Date.now();
+  const prices = { BTC: 50000, XRP: 0.5, ETH: 2400, OLD: 10, NOL: 3 };
   const tracked = [
-    { symbol: 'BTC', target: 48000, sl: 46000, status: 'pending' },
-    { symbol: 'XRP', target: 0.6, sl: 0.55, status: 'pending' },
-    { symbol: 'ETH', target: 2500, sl: 2350, status: 'pending' },
-    { symbol: 'SOL', target: 200, sl: 180, status: 'pending' },
+    { symbol: 'BTC', entryLow: 49900, entryHigh: 50100, target: 48000, sl: 46000, status: 'pending', entered: true, createdAt: now - 7200e3, expiresAt: now + DAY },   // قبلاً ورود خورده + تارگت خورده → Hit
+    { symbol: 'XRP', entryLow: 0.49, entryHigh: 0.51, target: 0.6, sl: 0.55, status: 'pending', entered: true, createdAt: now - 7200e3, expiresAt: now + DAY },        // ورود خورده + زیر حدضرر → Miss
+    { symbol: 'ETH', entryLow: 2500, entryHigh: 2600, target: 2650, sl: 2450, status: 'pending', entered: false, createdAt: now - 3600e3, expiresAt: now + DAY },      // هنوز به بازهٔ ورود نزده → Pending می‌ماند (تارگت/حدضرر چک نمی‌شود)
+    { symbol: 'OLD', entryLow: 9.9, entryHigh: 10.1, target: 11, sl: 9.5, status: 'pending', entered: false, createdAt: now - 2 * DAY, expiresAt: now - DAY },           // منقضی → Miss (دیگر pending ابدی نیست)
+    { symbol: 'NOL', entryLow: 2.9, entryHigh: 3.1, target: 3.3, sl: 2.8, status: 'pending', entered: false, createdAt: now - 3600e3, expiresAt: now + DAY },          // قیمت دارد اما هنوز enter نشده
   ];
-  const { evaluated, stillPending } = evaluatePredictions(tracked, s => prices[s]);
+  const { evaluated, stillPending } = evaluatePredictions(tracked, s => prices[s], now, DAY);
   assert.strictEqual(evaluated.find(p => p.symbol === 'BTC').status, 'hit');
   assert.strictEqual(evaluated.find(p => p.symbol === 'XRP').status, 'miss');
-  assert.strictEqual(stillPending.length, 2); // ETH و SOL
+  assert.strictEqual(evaluated.find(p => p.symbol === 'OLD').status, 'miss');
+  assert.ok(evaluated.find(p => p.symbol === 'OLD').expired);
+  assert.strictEqual(evaluated.length, 3);
+  assert.strictEqual(stillPending.length, 2); // ETH و NOL
   assert.ok(stillPending.every(p => p.status === 'pending'));
+  // گیت ورود: ETH داخل بازهٔ ورود می‌آید → entered می‌شود
+  const r2 = evaluatePredictions(stillPending, s => ({ ETH: 2550, NOL: 3 }[s]), now + 600e3, DAY);
+  assert.ok(r2.stillPending.find(p => p.symbol === 'ETH').entered === true);
+  assert.strictEqual(r2.evaluated.length, 0);
+  // آمار وین‌ریت: BTC با ۲ hit + ۱ miss → ۶۶.۷٪؛ XRP فقط miss → ۰٪؛ بدون سابقه → null
+  let stats = {};
+  for (const [sym, st] of [['BTC','hit'],['BTC','hit'],['BTC','miss'],['XRP','miss']]) stats = updatePredStats(stats, sym, st);
+  assert.ok(Math.abs(winrateFromStats(stats, 'BTC') - (2/3)*100) < 0.01);
+  assert.strictEqual(winrateFromStats(stats, 'XRP'), 0);
+  assert.strictEqual(winrateFromStats(stats, 'SOL'), null);
 }
 
-// ۱۴) انتخاب پیش‌بینی‌های جدید (آستانه + حذف pending تکراری) + قالب دقیق دو باکس
+// ۱۴) انتخاب پیش‌بینی‌های جدید (آستانه + حذف pending تکراری) + قالب دقیق دو باکس (وین‌ریت پارامتر دوم)
 {
   const { selectPredictions } = require('./scan');
   const tg = require('./telegram');
   const scored = [
-    { symbol: 'A', score: 80, levels: { entryLow: 1.255, entryHigh: 1.265, tp1: 1.35, tp1Pct: 7.1, sl: 1.245, slPct: 1.2 } },
-    { symbol: 'B', score: 65, levels: { entryLow: 2, entryHigh: 2.1, tp1: 2.3, tp1Pct: 9.5, sl: 1.95, slPct: 3.6 } },
-    { symbol: 'C', score: 45, levels: { entryLow: 3, entryHigh: 3.1, tp1: 3.3, tp1Pct: 6.4, sl: 2.95, slPct: 2.9 } }, // زیر آستانهٔ 50
+    { symbol: 'A', score: 80, levels: { entryLow: 1.255, entryHigh: 1.265, target: 1.35, targetPct: 7.14, sl: 1.245, slPct: -1.2 } },
+    { symbol: 'B', score: 65, levels: { entryLow: 2, entryHigh: 2.1, target: 2.3, targetPct: 9.52, sl: 1.95, slPct: -3.6 } },
+    { symbol: 'C', score: 45, levels: { entryLow: 3, entryHigh: 3.1, target: 3.3, targetPct: 6.4, sl: 2.95, slPct: -2.9 } }, // زیر آستانهٔ 50
   ];
-  const preds = selectPredictions(scored, ['B'], 50, 5);
+  const stats = { A: { hit: 3, miss: 1 } }; // A: 75٪ → 3/(3+1)
+  const preds = selectPredictions(scored, ['B'], 50, 5, stats);
   assert.strictEqual(preds.length, 1); // B در pending است، C زیر آستانه
   assert.strictEqual(preds[0].symbol, 'A');
-  const box2 = tg.buildPredictionsMessage(preds);
-  assert.strictEqual(box2, 'A | 1.255-1.265 | 1.350 (7%) | 1.245(1%)');
+  assert.ok(Math.abs(preds[0].winrate - 75) < 0.01);
+  // قالب باکس ۲ — پارامتر دوم وین‌ریت (بدون سابقه → new)، بقیه شیفت شده‌اند به جلو
+  const box2 = tg.buildPredictionsMessage([
+    { symbol: 'A', winrate: 75, entryLow: 1.255, entryHigh: 1.265, target: 1.35, targetPct: 7.14, sl: 1.245, slPct: -1.2 },
+    { symbol: 'ICEN', winrate: null, entryLow: 1.255, entryHigh: 1.265, target: 1.35, targetPct: 5, sl: 1.245, slPct: -1 },
+  ]);
+  assert.strictEqual(box2, 'A | 75% | 1.255-1.265 | 1.350 (7.1%) | 1.245(1.2%)\nICEN | new | 1.255-1.265 | 1.350 (5%) | 1.245(1%)');
   const box1 = tg.buildReviewMessage([
     { symbol: 'BTC', status: 'pending' },
     { symbol: 'XRP', status: 'miss' },

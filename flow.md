@@ -1,9 +1,9 @@
 # CryptoBot — System Flow
 
-> Flowcharts for the crypto prediction bot (bot version **v3.0**).
+> Flowcharts for the crypto prediction bot (bot version **v3.1**).
 > GitHub renders the Mermaid blocks below natively — or paste any block into [mermaid.live](https://mermaid.live) to preview.
 
-**One run = one scan cycle:** trigger → market data → universe filter → deep analysis → scoring → **two Telegram boxes** (Box 1: Hit/Miss/Pending review of previous predictions · Box 2: new predictions, max 5, USDT prices) → memory update.
+**One run = one scan cycle:** trigger → market data → universe filter → deep analysis (direction: 4h/1h/15m scoring) → **15m trade levels** (entry zone / SL / target, ~24h horizon) → **two Telegram boxes** (Box 1: Hit/Miss/Pending review · Box 2: new predictions, max 5, winrate as second column, USDT prices) → memory update.
 
 ---
 
@@ -77,32 +77,41 @@ flowchart LR
 
 ---
 
-## 3. Prediction Lifecycle (Hit / Miss / Pending)
+## 3. Prediction Lifecycle (Pending → Entered → Hit / Miss / Expired)
 
-Each run first evaluates tracked predictions against the latest prices (SL is checked before the target — conservative), then picks new predictions: score >= 50 (the 50% winrate gate), symbols already Pending are excluded, top 5 by score. Tracked predictions live in `.state/state.json` and survive between runs via the Actions cache.
+Each run first evaluates tracked predictions, then picks new ones. Two anti-stale rules: **entry gate** (Hit/Miss only counts after price actually reached the entry zone) and **24h TTL** (a prediction that never resolves becomes an expired Miss — nothing stays Pending forever). Trade levels come from **15m candles** so entry/SL/target sit near real execution prices; 4h/1h timeframes only set direction and score.
 
 ```mermaid
 flowchart TD
     LOAD["load pending predictions<br>from .state"]
-    EVAL{"latest price<br>vs levels?"}
+    FILL{"price reached<br>entry zone?"}
+    ENT["mark entered = true<br>(trade is now active)"]
+    EXP{"older than 24h TTL?"}
+    EVAL{"entered?<br>price vs SL / target"}
     HIT["status = Hit<br>(target reached)"]
     MISS["status = Miss<br>(SL reached)"]
-    PEND["stays Pending<br>(between levels / no price)"]
-    SCORED["new scan results<br>score 0-100"]
+    EXPM["status = Miss<br>(expired, slot freed)"]
+    PEND["stays Pending"]
+    SCORED["new scan results<br>score 0-100 (4h/1h/15m direction)"]
+    LVL["15m levels:<br>entry zone / SL / target<br>horizon ~24h"]
     GATE{"score >= 50?<br>(winrate target)"}
     SKIP["skip: already Pending"]
-    PICK["top 5 by score<br>new predictions"]
+    PICK["top 5 by score<br>+ per-symbol winrate"]
     SEND["Box 1: Hit / Miss / Pending review<br>Box 2: new predictions table"]
 
-    LOAD --> EVAL
+    LOAD --> FILL
+    FILL -- "yes" --> ENT --> EXP
+    FILL -- "not yet" --> EXP
+    EXP -- "yes" --> EXPM --> SEND
+    EXP -- "no" --> EVAL
     EVAL -- "price <= SL" --> MISS
     EVAL -- "price >= target" --> HIT
-    EVAL -- "otherwise" --> PEND
+    EVAL -- "in between" --> PEND
     SCORED --> GATE
-    GATE -- "yes and fresh" --> PICK
+    GATE -- "yes and fresh" --> LVL --> PICK
     GATE -- "already Pending" --> SKIP
-    HIT --> SEND
     MISS --> SEND
+    HIT --> SEND
     PEND --> SEND
     PICK --> SEND
 
@@ -110,14 +119,14 @@ flowchart TD
     classDef dec fill:#FFF7ED,stroke:#F59E0B,stroke-width:2px,color:#1E293B
     classDef ok fill:#F0FDF4,stroke:#10B981,stroke-width:1.5px,color:#1E293B
     classDef mut fill:#F1F5F9,stroke:#94A3B8,stroke-width:1.5px,color:#475569
-    class LOAD,SCORED proc
-    class EVAL,GATE dec
+    class LOAD,SCORED,LVL,ENT proc
+    class FILL,EXP,EVAL,GATE dec
     class HIT,SEND ok
-    class PEND,SKIP,PICK,MISS mut
+    class PEND,SKIP,PICK,MISS,EXPM mut
 ```
 
 Box 1 rows (Hit first, then Miss, then Pending): `SYMBOL | Hit` · `SYMBOL | Miss` · `SYMBOL | Pending`.
-Box 2 rows (all prices in USDT): `SYMBOL | entryLow-entryHigh | target (x%) | SL(y%)` — e.g. `ETH | 1.255-1.265 | 1.35 (5%) | 1.245(1%)`.
+Box 2 rows (all prices in USDT; **second column = per-symbol historical winrate**, no history yet → `new`): `SYMBOL | winrate | entryLow-entryHigh | target (x%) | SL(y%)` — e.g. `ETH | 62.5% | 1.255-1.265 | 1.35 (5%) | 1.245(1%)`, first prediction ever → `ICEN | new | 1.255-1.265 | 1.35 (5%) | 1.245(1%)`.
 
 ---
 
@@ -195,4 +204,4 @@ flowchart TD
 | Config & memory | `config.js`, `state-file.js` |
 | Docs & QA | `README.md`, `flow.md`, `test.js`, `package.json` |
 
-**Key parameters** (all overridable in `scan.yml`): `PREDICTION_THRESHOLD=50` (winrate target), `PREDICTION_COUNT=5`, `PREDICTION_MAX_TRACKED=15`, `CANDIDATES_LIMIT=18`, `FETCH_CONCURRENCY=4`, schedule `2-59/5 * * * *`.
+**Key parameters** (all overridable in `scan.yml`): `PREDICTION_THRESHOLD=50` (winrate target), `PREDICTION_COUNT=5`, `PREDICTION_TTL_HOURS=24` (prediction horizon), `PREDICTION_MAX_TRACKED=15`, `CANDIDATES_LIMIT=18`, `FETCH_CONCURRENCY=4`, schedule `2-59/5 * * * *`.

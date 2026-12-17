@@ -56,4 +56,16 @@ function setPredictions(list) {
   data.predictions = Array.isArray(list) ? list : [];
 }
 
-module.exports = { load, save, acquire, backend, getPredictions, setPredictions };
+// آمار تاریخی Hit/Miss هر ارز: { SYMBOL: { hit, miss } } — برای محاسبهٔ وین‌ریت (پارامتر دوم باکس ۲)
+function getPredStats() {
+  if (!data) load();
+  if (typeof data.predStats !== 'object' || data.predStats === null || Array.isArray(data.predStats)) return {};
+  return data.predStats;
+}
+
+function setPredStats(stats) {
+  if (!data) load();
+  data.predStats = stats && typeof stats === 'object' ? stats : {};
+}
+
+module.exports = { load, save, acquire, backend, getPredictions, setPredictions, getPredStats, setPredStats };

@@ -94,44 +94,91 @@ function winrateFromStats(stats, symbol, setup = null, regime = null) {
   return winrateData(stats, symbol, setup, regime).winrate;
 }
 
-function selectPredictions(scored, pendingSymbols, threshold, count, stats, nowMs = Date.now(), ttlMs = 24 * 3600 * 1000, blockedSymbols = [], regime = 'unknown') {
+function selectPredictions(scored, pendingSymbols, threshold, count, stats, nowMs = Date.now(), ttlMs = 12 * 3600 * 1000, blockedSymbols = [], regime = 'unknown') {
   const blocked = new Set([...(pendingSymbols || []), ...(blockedSymbols || [])]);
-  const dynamicThreshold = threshold + (regime === 'neutral' ? config.MIN_SCORE_NEUTRAL_BONUS : 0);
-  return (scored || [])
-    .filter(item => {
-      if (!item || !item.symbol || !item.levels || !Number.isFinite(item.score)) return false;
-      if (item.score < dynamicThreshold || item.setup === 'MIXED' || blocked.has(item.symbol)) return false;
-      if (!Number.isFinite(item.levels.rr) || item.levels.rr < config.MIN_RISK_REWARD) return false;
-      if (regime === 'unknown' || regime === 'off') return false;
-      return true;
-    })
-    .sort((a, b) => b.score - a.score || b.levels.rr - a.levels.rr)
-    .slice(0, count)
-    .map(item => {
-      const historical = winrateData(stats, item.symbol, item.setup, regime);
-      return {
-        symbol: item.symbol,
-        setup: item.setup,
-        regime,
-        entry: item.levels.entry,
-        entryLow: item.levels.entryLow,
-        entryHigh: item.levels.entryHigh,
-        target: item.levels.target,
-        targetPct: item.levels.targetPct,
-        sl: item.levels.sl,
-        slPct: item.levels.slPct,
-        rr: item.levels.rr,
-        score: item.score,
-        winrate: historical.winrate,
-        winrateN: historical.sampleCount,
-        winrateScope: historical.scope,
-        status: 'pending',
-        entered: false,
-        createdAt: nowMs,
-        expiresAt: nowMs + ttlMs,
-        lastEvaluatedAt: 0,
-      };
-    });
+  const eligible = [];
+  for (const raw of scored || []) {
+    if (!raw || !raw.symbol || !raw.levels || !Number.isFinite(raw.score) || blocked.has(raw.symbol)) continue;
+    const rr = raw.levels.rr;
+    if (!Number.isFinite(rr) || rr < config.MIN_RISK_REWARD) continue;
+    const metrics = raw.stats || {};
+    const relative = metrics.relativeStrength24;
+    const aligned = metrics.multiTfAligned === true;
+    const rsi = metrics.rsi1;
+    if (Number.isFinite(metrics.distFromEma20Atr) && metrics.distFromEma20Atr > 4) continue;
+    if (Number.isFinite(rsi) && rsi > 78) continue;
+    if (Number.isFinite(relative) && relative < -5) continue;
+    let setup = raw.setup;
+    if (setup === 'MIXED') {
+      if (!(raw.score >= Math.max(70, threshold + 6) && aligned && Number.isFinite(rsi) && rsi >= 48 && rsi <= 68)) continue;
+      setup = 'CONFLUENCE';
+    }
+    const recognized = ['BREAKOUT', 'PULLBACK', 'OVERSOLD', 'TREND_CONT', 'CONFLUENCE'].includes(setup);
+    if (!recognized) continue;
+    let tier = null;
+    if (regime === 'on') {
+      if (raw.score >= Math.max(70, threshold + 6) && rr >= 1.65) tier = 0;
+      else if (raw.score >= Math.max(64, threshold) && rr >= 1.5) tier = 1;
+      else if (raw.score >= Math.max(60, threshold - 4) && rr >= 1.4 && aligned) tier = 2;
+    } else if (regime === 'neutral') {
+      if (raw.score >= Math.max(70, threshold + 5) && rr >= 1.7) tier = 0;
+      else if (raw.score >= Math.max(64, threshold) && rr >= 1.5) tier = 1;
+      else if (raw.score >= Math.max(60, threshold - 4) && rr >= 1.4 && aligned && (!Number.isFinite(relative) || relative >= 0)) tier = 2;
+    } else if (regime === 'off') {
+      if (raw.score >= Math.max(75, threshold + 11) && rr >= 1.9 && aligned && Number.isFinite(relative) && relative >= 3) tier = 0;
+    }
+    if (tier === null) continue;
+    eligible.push({ raw, setup, tier, relative: Number.isFinite(relative) ? relative : -Infinity });
+  }
+  if (eligible.length < Math.min(config.PREDICTION_MIN_COUNT, count) && (regime === 'on' || regime === 'neutral')) {
+    const selectedSymbols = new Set(eligible.map(item => item.raw.symbol));
+    for (const raw of scored || []) {
+      if (!raw || !raw.symbol || selectedSymbols.has(raw.symbol) || blocked.has(raw.symbol) || !raw.levels || !Number.isFinite(raw.score)) continue;
+      const metrics = raw.stats || {};
+      const relative = metrics.relativeStrength24;
+      if (raw.setup === 'MIXED' || metrics.multiTfAligned !== true) continue;
+      if (!Number.isFinite(raw.levels.rr) || raw.levels.rr < config.MIN_RISK_REWARD) continue;
+      if (raw.score < (regime === 'on' ? 57 : 59)) continue;
+      if (regime === 'neutral' && Number.isFinite(relative) && relative < 0) continue;
+      if (Number.isFinite(metrics.rsi1) && (metrics.rsi1 < 42 || metrics.rsi1 > 72)) continue;
+      if (Number.isFinite(metrics.distFromEma20Atr) && (metrics.distFromEma20Atr < -1.5 || metrics.distFromEma20Atr > 3)) continue;
+      if (Number.isFinite(relative) && relative < -2.5) continue;
+      eligible.push({ raw, setup: raw.setup, tier: 3, relative: Number.isFinite(relative) ? relative : -Infinity });
+      selectedSymbols.add(raw.symbol);
+      if (eligible.length >= Math.min(config.PREDICTION_MIN_COUNT, count)) break;
+    }
+  }
+  eligible.sort((a, b) => a.tier - b.tier || b.raw.score - a.raw.score || b.raw.levels.rr - a.raw.levels.rr || b.relative - a.relative);
+  return eligible.slice(0, count).map(({ raw: item, setup }) => {
+    const historical = winrateData(stats, item.symbol, setup, regime);
+    const backtest = Number.isFinite(historical.winrate) ? historical.winrate : item.score;
+    return {
+      symbol: item.symbol,
+      setup,
+      regime,
+      entry: item.levels.entry,
+      entryLow: item.levels.entryLow,
+      entryHigh: item.levels.entryHigh,
+      target: item.levels.target,
+      targetLow: Number.isFinite(item.levels.targetLow) ? item.levels.targetLow : item.levels.target,
+      targetHigh: Number.isFinite(item.levels.targetHigh) ? item.levels.targetHigh : item.levels.target,
+      targetPct: item.levels.targetPct,
+      sl: item.levels.sl,
+      slPct: item.levels.slPct,
+      rr: item.levels.rr,
+      score: item.score,
+      backtest,
+      backtestSamples: historical.sampleCount,
+      winrate: historical.winrate,
+      winrateN: historical.sampleCount,
+      winrateScope: historical.scope,
+      status: 'pending',
+      entered: false,
+      createdAt: nowMs,
+      expiresAt: nowMs + ttlMs,
+      lastEvaluatedAt: 0,
+    };
+  });
 }
 
 function finishPrediction(prediction, status, exitPrice = null, reason = null) {
@@ -370,24 +417,17 @@ async function runScan(opts = {}) {
     log(`نتایج: جدید=${newPredictions.length}، باز=${result.pendingCount}، بسته‌شده=${evaluation.evaluated.length}`);
 
     const message = tg.buildCycleMessage({
-      timestamp: new Date(nowMs).toISOString(),
-      provider,
-      topN: result.topN,
-      matchedPairs: result.matchedPairs,
-      analyzed: result.analyzed,
-      regime: ctx.regime,
-      regimeDetail: ctx.detail,
-      fng,
+      previous: [...state.getPredictionHistory(), ...evaluation.stillPending],
       predictions: newPredictions,
-      evaluated: evaluation.evaluated,
-      pending: [...evaluation.stillPending, ...newPredictions],
-      errors: result.errors,
     });
     const reportRequired = config.ALWAYS_REPORT || newPredictions.length || evaluation.evaluated.length;
-    if (!dryRun && reportRequired) {
+    if (!message.trim()) {
+      result.telegramDelivered = true;
+      result.reportSkipped = true;
+    } else if (!dryRun && reportRequired) {
       result.reportAttempted = true;
       try {
-        const sent = await tg.sendTelegram(message, 'HTML');
+        const sent = await tg.sendTelegram(message, null);
         result.messages.push({ symbol: '_cycle_', ok: sent.sent, reason: sent.reason, text: message });
         if (sent.sent) {
           result.sent++;

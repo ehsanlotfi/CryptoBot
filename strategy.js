@@ -90,7 +90,7 @@ function buildUniverse(coins, tickers) {
 // ================= پری‌فیلتر (مرحله ۱) =================
 // برای هر ارز در universe یک اسکور ارزان از تیکر 24h؛ بهترین‌ها تحلیل عمیق می‌شوند.
 function preselectCandidates(universe, btcSym = 'BTC') {
-  const items = universe.filter(item => item.ticker.quoteVol >= config.MIN_QUOTE_VOLUME_USD && Number.isFinite(item.ticker.chg24));
+  const items = universe.filter(item => item.ticker.quoteVol >= config.MIN_QUOTE_VOLUME_USD && Number.isFinite(item.ticker.chg24) && Number.isFinite(item.ticker.last) && item.ticker.last > 0);
   if (!items.length) return [];
   const btc = items.find(item => item.symbol === btcSym);
   const btcChange = btc ? btc.ticker.chg24 : 0;
@@ -159,7 +159,12 @@ function computeTf(c) {
 // ================= وضعیت کلی بازار (BTC) =================
 function marketRegime(btc1h, btc4h, btcTicker = null) {
   if (!btc1h || btc1h.length < 220 || !btc4h || btc4h.length < 60) {
-    return { regime: 'unknown', fng: null, detail: 'دادهٔ کافی BTC برای تشخیص رژیم بازار وجود ندارد' };
+    if (btcTicker && Number.isFinite(btcTicker.chg24)) {
+      const change = btcTicker.chg24;
+      const regime = change <= -4 ? 'off' : change >= 3 ? 'on' : 'neutral';
+      return { regime, fng: null, btcChg24: change, detail: `BTC 24h fallback=${change.toFixed(2)}%` };
+    }
+    return { regime: 'unknown', fng: null, detail: 'BTC market data unavailable' };
   }
   const one = computeTf(btc1h);
   const four = computeTf(btc4h);
@@ -386,7 +391,9 @@ function analyzeSymbol(u, data, ctx) {
   score = Math.max(0, Math.min(100, Math.round(score)));
 
   // ================= نوع ستاپ =================
-  const setup = detectSetup({ close, res40, volRatio, rsi1, stK: stK1h, stD: stD1h, atr1, ema20_1, ema50_1, adx1, pullbackDepth, cInfo1, hh, hl, f1 });
+  const multiTfAligned = (close > ema20_4 || close > ema50_4) && close > ema20_1 && I.last(c15).c > I.last(f15.ema20);
+  let setup = detectSetup({ close, res40, volRatio, rsi1, stK: stK1h, stD: stD1h, atr1, ema20_1, ema50_1, adx1, pullbackDepth, cInfo1, hh, hl, f1 });
+  if (setup === 'MIXED' && multiTfAligned && rsi1 >= 48 && rsi1 <= 68 && distAtr <= 3 && distAtr >= -1.5) setup = 'CONFLUENCE';
 
   // ================= سطوح معامله (روی کندل ۱۵ دقیقه — نزدیک قیمت واقعی اجرا) =================
   const levels = buildLevels15m(data, t.last);
@@ -406,7 +413,7 @@ function analyzeSymbol(u, data, ctx) {
       distFromEma20Atr: distAtr, adx1: adx1 ? adx1.adx : null,
       price: close, price24hHigh: t.high24, price24hLow: t.low24,
       regime: ctx.regime, fng: ctx.fng, relativeStrength24,
-      multiTfAligned: (close > ema20_4 || close > ema50_4) && close > ema20_1 && I.last(c15).c > I.last(f15.ema20),
+      multiTfAligned,
     },
   };
 }
@@ -416,12 +423,12 @@ function analyzeSymbol(u, data, ctx) {
 // تایم‌فریم‌های بالاتر فقط جهت و امتیاز را تعیین می‌کنند.
 const S15 = {
   res: 48,
-  sup: 24,
-  swing: 96,
-  minStopAtr: 0.9,
-  maxStopAtr: 3.5,
-  minRR: 1.8,
-  maxTargetRR: 3,
+  sup: 18,
+  swing: 72,
+  minStopAtr: 0.85,
+  maxStopAtr: 4,
+  minRR: 1.45,
+  maxTargetRR: 3.1,
 };
 
 function buildLevels15m(data, currentPrice = null) {
@@ -431,7 +438,7 @@ function buildLevels15m(data, currentPrice = null) {
   if (!(atrValue > 0)) return null;
   const last = candles[candles.length - 1];
   const referencePrice = Number.isFinite(currentPrice) && currentPrice > 0 ? currentPrice : last.c;
-  if (Math.abs(referencePrice - last.c) > atrValue * 0.75) return null;
+  if (Math.abs(referencePrice - last.c) > atrValue * 0.9) return null;
   const previous = candles.slice(0, -1);
   const resistanceBars = previous.slice(-S15.res);
   const supportBars = previous.slice(-S15.sup);
@@ -439,28 +446,30 @@ function buildLevels15m(data, currentPrice = null) {
   const resistance = Math.max(...resistanceBars.map(item => item.h));
   const support = Math.min(...supportBars.map(item => item.l));
   const swingLow = Math.min(...swingBars.map(item => item.l));
-  const entryLow = Math.max(swingLow, referencePrice - 0.15 * atrValue);
+  const entryLow = Math.max(swingLow, referencePrice - 0.2 * atrValue);
   const entryHigh = referencePrice + 0.05 * atrValue;
   if (!(entryLow > 0 && entryHigh > entryLow)) return null;
   const entry = entryHigh;
-  const structuralStop = support - 0.15 * atrValue;
-  const sl = Math.min(structuralStop, entry - S15.minStopAtr * atrValue);
+  const structuralStop = support - 0.12 * atrValue;
+  const volatilityStop = entry - S15.minStopAtr * atrValue;
+  const sl = Math.min(structuralStop, volatilityStop);
   const risk = entry - sl;
   const riskAtr = risk / atrValue;
-  if (!(risk > 0) || riskAtr > S15.maxStopAtr || risk / entry > 0.045) return null;
-  let target = entry + 2.2 * risk;
+  if (!(risk > 0) || riskAtr > S15.maxStopAtr || risk / entry > 0.05) return null;
+  const minimumTarget = entry + S15.minRR * risk;
+  let target = entry + 1.8 * risk;
   if (resistance > entry) {
-    const structuralTarget = resistance - 0.05 * atrValue;
-    if (structuralTarget - entry < S15.minRR * risk) return null;
+    const structuralTarget = resistance - 0.03 * atrValue;
+    if (structuralTarget < minimumTarget) return null;
     target = Math.min(structuralTarget, entry + S15.maxTargetRR * risk);
   }
-  target = Math.min(target, entry * 1.08);
+  target = Math.min(target, entry * 1.09);
   const rr = (target - entry) / risk;
   if (!(target > entry) || rr < S15.minRR) return null;
-  const targetPct = ((target - entry) / entry) * 100;
-  const slPct = ((sl - entry) / entry) * 100;
-  const tp1 = entry + 1.8 * risk;
-  const tp2 = entry + 2.4 * risk;
+  const targetPct = ((target / entry) - 1) * 100;
+  const slPct = ((sl / entry) - 1) * 100;
+  const tp1 = entry + 1.5 * risk;
+  const tp2 = entry + 2.2 * risk;
   const tp3 = target;
   return {
     entry,
@@ -473,8 +482,8 @@ function buildLevels15m(data, currentPrice = null) {
     tp1,
     tp2,
     tp3,
-    tp1Pct: ((tp1 - entry) / entry) * 100,
-    tp2Pct: ((tp2 - entry) / entry) * 100,
+    tp1Pct: ((tp1 / entry) - 1) * 100,
+    tp2Pct: ((tp2 / entry) - 1) * 100,
     tp3Pct: targetPct,
     rr,
     slPct,
@@ -488,20 +497,16 @@ function buildLevels15m(data, currentPrice = null) {
 // ================= تشخیص نوع ستاپ =================
 function detectSetup(v) {
   const { close, res40, volRatio, rsi1, stK, stD, ema20_1, adx1, pullbackDepth, cInfo1, f1 } = v;
-  const bullishCandle = cInfo1.closePos != null && cInfo1.closePos >= 0.5;
-  // ۱) شکست با حجم
-  if (close > res40 && volRatio != null && volRatio >= 1.5 && rsi1 != null && rsi1 < 76) return 'BREAKOUT';
-  // ۲) پولبک در روند
+  const bullishCandle = cInfo1.closePos != null && cInfo1.closePos >= 0.48;
+  if (close > res40 && volRatio != null && volRatio >= 1.25 && rsi1 != null && rsi1 < 78) return 'BREAKOUT';
   if (ema20_1 != null && I.last(f1.ema9) > I.last(f1.ema20)
-      && Math.abs(close - ema20_1) <= 1.2 * v.atr1
-      && bullishCandle && rsi1 != null && rsi1 >= 35 && rsi1 <= 60
-      && (pullbackDepth == null || (pullbackDepth > 0.15 && pullbackDepth < 0.85))) return 'PULLBACK';
-  // ۳) برگشت از اشباع فروش
-  if (rsi1 != null && rsi1 <= 34 && stK != null && stD != null && stK > stD && bullishCandle) return 'OVERSOLD';
-  // ۴) ادامهٔ روند (ADX بالا + فاز استراحت کوتاه)
-  if (adx1 && adx1.adx >= 25 && adx1.plusDI > adx1.minusDI
-      && close > ema20_1 && Math.abs(close - ema20_1) <= 0.8 * v.atr1
-      && (pullbackDepth != null && pullbackDepth > 0.1 && pullbackDepth < 0.6)) return 'TREND_CONT';
+      && Math.abs(close - ema20_1) <= 1.4 * v.atr1
+      && bullishCandle && rsi1 != null && rsi1 >= 35 && rsi1 <= 65
+      && (pullbackDepth == null || (pullbackDepth > 0.1 && pullbackDepth < 0.9))) return 'PULLBACK';
+  if (rsi1 != null && rsi1 <= 38 && stK != null && stD != null && stK > stD && bullishCandle) return 'OVERSOLD';
+  if (adx1 && adx1.adx >= 22 && adx1.plusDI > adx1.minusDI
+      && close > ema20_1 && Math.abs(close - ema20_1) <= 1.0 * v.atr1
+      && (pullbackDepth != null && pullbackDepth > 0.08 && pullbackDepth < 0.7)) return 'TREND_CONT';
   return 'MIXED';
 }
 

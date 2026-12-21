@@ -218,79 +218,64 @@ function buildNoResultMessage(result, ctx, nearList, topList) {
   return lines.join('\n');
 }
 
-// ---------- دو باکس پیش‌بینی (قالب دقیق — بدون هیچ توضیح اضافه) ----------
-const PRED_LABEL = { hit: 'Hit', miss: 'Miss', pending: 'Pending' };
-const PRED_ORDER = { hit: 0, miss: 1, pending: 2 };
+const PRED_LABEL = { hit: 'Hit', miss: 'Miss', pending: 'Pending', ambiguous: 'Miss', expired: 'Miss', unresolved: 'Miss' };
 
-// باکس ۱: بررسی پیش‌بینی‌های قبلی — «SYMBOL | Hit/Miss/Pending» (Hitها، بعد Missها، بعد Pendingها)
-function buildReviewMessage(tracked) {
-  const rows = (tracked || [])
-    .filter(p => p && p.symbol && PRED_LABEL[p.status])
-    .sort((a, b) => (PRED_ORDER[a.status] - PRED_ORDER[b.status]))
-    .map(p => `${p.symbol} | ${PRED_LABEL[p.status]}`);
-  return rows.length ? rows.join('\n') : '';
-}
-
-// درصد اعشاری هوشمند: عدد صحیح بدون اعشار، وگرنه یک رقم اعشار
 function pctSmart(v) {
-  if (!Number.isFinite(v)) return '—';
-  const r = Math.round(v * 10) / 10;
-  return Number.isInteger(r) ? String(r) : r.toFixed(1);
+  if (!Number.isFinite(v)) return '0';
+  const rounded = Math.round(v * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
-// باکس ۲: پیش‌بینی‌های جدید — «SYMBOL | winrate | ورود | تارگت (%) | حدضرر(%)» — پارامتر دوم = وین‌ریت تاریخی ارز
-// winrate برحسب درصد (مثلاً 67 یا 62.5)؛ بدون سابقه → «new». همهٔ قیمت‌ها تتر.
-function buildPredictionsMessage(preds) {
-  const rows = (preds || [])
-    .filter(p => p && p.symbol && Number.isFinite(p.target) && Number.isFinite(p.sl))
-    .map(p => `${p.symbol} | ${Number.isFinite(p.winrate) ? pctSmart(p.winrate) + '%' : 'new'} | ${fmtPrice(p.entryLow)}-${fmtPrice(p.entryHigh)} | ${fmtPrice(p.target)} (${pctSmart(p.targetPct)}%) | ${fmtPrice(p.sl)}(${pctSmart(Math.abs(p.slPct))}%)`);
-  return rows.length ? rows.join('\n') : '';
+function fmtSignalPrice(value) {
+  if (!Number.isFinite(value)) return '0';
+  const n = Math.abs(value);
+  if (n >= 1000) return value.toLocaleString('en-US', { maximumFractionDigits: 2, useGrouping: false });
+  if (n >= 1) return value.toFixed(4).replace(/\.?0+$/, '');
+  if (n >= 0.01) return value.toFixed(6).replace(/\.?0+$/, '');
+  if (n >= 0.0001) return value.toFixed(8).replace(/\.?0+$/, '');
+  return Number(value.toPrecision(6)).toString();
+}
+
+function reviewStatus(prediction) {
+  if (!prediction || !prediction.status) return null;
+  if (prediction.status === 'timeout') return Number.isFinite(prediction.netReturnPct) && prediction.netReturnPct > 0 ? 'Hit' : 'Miss';
+  return PRED_LABEL[prediction.status] || null;
+}
+
+function buildReviewMessage(predictions) {
+  const latest = new Map();
+  for (const prediction of predictions || []) {
+    if (!prediction || !prediction.symbol) continue;
+    const status = reviewStatus(prediction);
+    if (!status) continue;
+    const time = Number.isFinite(prediction.createdAt) ? prediction.createdAt : Number.isFinite(prediction.completedAt) ? prediction.completedAt : 0;
+    const existing = latest.get(prediction.symbol);
+    if (!existing || time >= existing.time) latest.set(prediction.symbol, { status, time });
+  }
+  return [...latest.entries()]
+    .sort((a, b) => b[1].time - a[1].time || a[0].localeCompare(b[0]))
+    .slice(0, 25)
+    .map(([symbol, value]) => `${symbol} | ${value.status}`)
+    .join('\n');
+}
+
+function buildPredictionsMessage(predictions) {
+  return (predictions || [])
+    .filter(item => item && item.symbol && Number.isFinite(item.entryLow) && Number.isFinite(item.entryHigh) && Number.isFinite(item.target) && Number.isFinite(item.sl))
+    .map(item => {
+      const backtest = Number.isFinite(item.backtest) ? item.backtest : Number.isFinite(item.score) ? item.score : 0;
+      const target = Number.isFinite(item.targetLow) && Number.isFinite(item.targetHigh) && item.targetLow !== item.targetHigh
+        ? `${fmtSignalPrice(item.targetLow)}-${fmtSignalPrice(item.targetHigh)}`
+        : fmtSignalPrice(item.target);
+      return `${item.symbol} | ${pctSmart(backtest)}% | ${fmtSignalPrice(item.entryLow)}-${fmtSignalPrice(item.entryHigh)} | ${target} | ${fmtSignalPrice(item.sl)}`;
+    })
+    .join('\n');
 }
 
 function buildCycleMessage(data) {
-  const lines = [];
-  const regime = REGIME_FA[data.regime] || (data.regime === 'unknown' ? 'نامشخص؛ صدور سیگنال متوقف' : data.regime || '—');
-  lines.push('<b>CryptoBot | گزارش اسکن ۱۵ دقیقه‌ای</b>');
-  lines.push(`زمان: ${escapeHtml(data.timestamp || new Date().toISOString())}`);
-  lines.push(`صرافی: <b>${escapeHtml(data.provider || '—')}</b> | رژیم BTC: <b>${escapeHtml(regime)}</b>`);
-  lines.push(`بازار: ${data.topN || 0} ارز | جفت‌ارز: ${data.matchedPairs || 0} | تحلیل موفق: ${data.analyzed || 0}`);
-  if (data.fng && Number.isFinite(data.fng.value)) lines.push(`ترس و طمع: ${data.fng.value} (${escapeHtml(data.fng.label || '')})`);
-  if (data.regimeDetail) lines.push(`<i>${escapeHtml(data.regimeDetail)}</i>`);
-  lines.push('');
-  if (data.predictions && data.predictions.length) {
-    lines.push('<b>پیشنهادهای جدید</b>');
-    for (const prediction of data.predictions.slice(0, 5)) {
-      const wr = Number.isFinite(prediction.winrate) ? `${prediction.winrate.toFixed(1)}٪ (${prediction.winrateN} نمونه؛ ${escapeHtml(prediction.winrateScope || 'نماد')})` : `دادهٔ کافی نیست (${prediction.winrateN || 0} نمونه)`;
-      lines.push(`<b>${escapeHtml(prediction.symbol)}</b> | امتیاز ${prediction.score}/100 | ${escapeHtml(SETUP_FA[prediction.setup] || prediction.setup)} | WR: ${wr}`);
-      lines.push(`ورود ${fmtPrice(prediction.entryLow)}–${fmtPrice(prediction.entryHigh)} | هدف ${fmtPrice(prediction.target)} (+${prediction.targetPct.toFixed(2)}٪) | حدضرر ${fmtPrice(prediction.sl)} (${prediction.slPct.toFixed(2)}٪) | R/R ${prediction.rr.toFixed(2)}`);
-    }
-  } else {
-    lines.push('<b>پیشنهاد جدیدی در این اسکن تأیید نشد.</b>');
-  }
-  if (data.evaluated && data.evaluated.length) {
-    const labels = { hit: 'هدف', miss: 'حدضرر', ambiguous: 'برخورد مبهم در یک کندل (محاسبهٔ محافظه‌کارانه)', expired: 'منقضی بدون ورود', timeout: 'خروج زمانی', unresolved: 'نتیجه نامشخص؛ دادهٔ خروج کافی نبود' };
-    lines.push('');
-    lines.push('<b>نتایج بسته‌شده</b>');
-    for (const item of data.evaluated.slice(0, 10)) {
-      const pnl = Number.isFinite(item.netReturnPct) ? ` | بازده خالص تخمینی ${item.netReturnPct.toFixed(2)}٪` : '';
-      lines.push(`${escapeHtml(item.symbol)}: ${labels[item.status] || item.status}${pnl}`);
-    }
-  }
-  const pendingItems = data.pending || [];
-  const pending = pendingItems.slice(0, 8);
-  lines.push('');
-  lines.push(`<b>پیش‌بینی‌های باز:</b> ${pendingItems.length}${pendingItems.length > pending.length ? ' مورد نمایش محدود شد' : ''}`);
-  if (pending.length) lines.push(pending.map(item => escapeHtml(item.symbol)).join('، '));
-  if (data.errors && data.errors.length) {
-    lines.push('');
-    lines.push('<b>هشدارهای اجرا</b>');
-    for (const error of data.errors.slice(0, 3)) lines.push(`• ${escapeHtml(error)}`);
-  }
-  lines.push('');
-  lines.push('این گزارش خروجی الگوریتم است؛ قبل از معامله، قیمت و شرایط اجرای سفارش را بررسی کنید.');
-  let message = lines.join('\n');
-  if (message.length > 3900) message = `${message.slice(0, 3850)}\n…`;
-  return message;
+  const previous = buildReviewMessage(data && data.previous);
+  const current = buildPredictionsMessage(data && data.predictions);
+  return [previous, current].filter(Boolean).join('\n\n');
 }
 
-module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage, parseChatCandidates, parseChatIds, discoverChatId, buildReviewMessage, buildPredictionsMessage, buildCycleMessage };
+module.exports = { sendTelegram, buildSignalMessage, buildNearMessage, buildStatusMessage, buildNoResultMessage, parseChatCandidates, parseChatIds, discoverChatId, buildReviewMessage, buildPredictionsMessage, buildCycleMessage, fmtSignalPrice };

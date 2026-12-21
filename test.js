@@ -214,35 +214,36 @@ function makeTrend(length, direction = 1) {
     symbol: 'AAA',
     score: 80,
     setup: 'PULLBACK',
+    stats: { multiTfAligned: true, relativeStrength24: 2, rsi1: 58 },
     levels: { entry: 100, entryLow: 99, entryHigh: 100, target: 104, sl: 98, rr: 2, targetPct: 4, slPct: -2 },
   };
-  assert.strictEqual(selectPredictions([base], [], 72, 4, {}, Date.now(), 86400000, [], 'on').length, 1);
-  assert.strictEqual(selectPredictions([{ ...base, setup: 'MIXED' }], [], 72, 4, {}, Date.now(), 86400000, [], 'on').length, 0);
-  assert.strictEqual(selectPredictions([{ ...base, score: 78 }], [], 72, 4, {}, Date.now(), 86400000, [], 'neutral').length, 0);
-  assert.strictEqual(selectPredictions([{ ...base, symbol: 'ALT' }], [], 72, 4, {}, Date.now(), 86400000, [], 'off').length, 0);
-  assert.strictEqual(selectPredictions([{ ...base, symbol: 'BTC', score: 90 }], [], 72, 4, {}, Date.now(), 86400000, [], 'off').length, 0);
-  assert.strictEqual(selectPredictions([base], [], 72, 4, {}, Date.now(), 86400000, [], 'unknown').length, 0);
+  assert.strictEqual(selectPredictions([base], [], 64, 4, {}, Date.now(), 43200000, [], 'on').length, 1);
+  const mixed = { ...base, setup: 'MIXED', score: 80 };
+  assert.strictEqual(selectPredictions([mixed], [], 64, 4, {}, Date.now(), 43200000, [], 'on')[0].setup, 'CONFLUENCE');
+  assert.strictEqual(selectPredictions([{ ...base, score: 78 }], [], 64, 4, {}, Date.now(), 43200000, [], 'neutral').length, 1);
+  assert.strictEqual(selectPredictions([{ ...base, symbol: 'ALT', stats: { multiTfAligned: true, relativeStrength24: 2, rsi1: 58 } }], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 0);
+  assert.strictEqual(selectPredictions([{ ...base, symbol: 'BTC', score: 90, stats: { multiTfAligned: true, relativeStrength24: 0, rsi1: 58 } }], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 0);
+  assert.strictEqual(selectPredictions([base], [], 64, 4, {}, Date.now(), 43200000, [], 'unknown').length, 0);
+  const fallback = { ...base, symbol: 'FALLBACK', score: 59, setup: 'PULLBACK', levels: { ...base.levels, rr: 1.45 } };
+  assert.strictEqual(selectPredictions([fallback], [], 64, 4, {}, Date.now(), 43200000, [], 'on').length, 1);
+  const fallbackTwo = { ...fallback, symbol: 'FALLBACK_TWO', score: 58 };
+  assert.strictEqual(selectPredictions([base, fallback, fallbackTwo], [], 64, 4, {}, Date.now(), 43200000, [], 'on').length, 3);
+  const riskOff = { ...base, symbol: 'RELATIVE', score: 80, stats: { multiTfAligned: true, relativeStrength24: 4, rsi1: 58 } };
+  assert.strictEqual(selectPredictions([riskOff], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 1);
 }
 
 {
   const text = telegram.buildCycleMessage({
-    timestamp: '2026-01-01T00:00:00.000Z',
-    provider: 'binance',
-    topN: 100,
-    matchedPairs: 80,
-    analyzed: 18,
-    regime: 'unknown',
-    predictions: [],
-    evaluated: [{ symbol: 'AAA', status: 'expired' }, { symbol: 'BBB', status: 'ambiguous' }],
-    pending: Array.from({ length: 10 }, (_, index) => ({ symbol: `P${index}` })),
-    errors: ['data warning'],
+    previous: [
+      { symbol: 'BTC', status: 'hit', createdAt: 300 },
+      { symbol: 'HINT', status: 'pending', createdAt: 200 },
+      { symbol: 'SOL', status: 'miss', createdAt: 100 },
+      { symbol: 'OLD', status: 'expired', createdAt: 50 },
+    ],
+    predictions: [{ symbol: 'XRP', score: 72, backtest: 72, entryLow: 1.2221, entryHigh: 1.2345, target: 12.2221, sl: 1.101 }],
   });
-  assert.ok(text.includes('نامشخص'));
-  assert.ok(text.includes('منقضی بدون ورود'));
-  assert.ok(text.includes('برخورد مبهم'));
-  assert.ok(text.includes('پیش‌بینی‌های باز:</b> 10'));
-  assert.ok(text.includes('مورد نمایش محدود شد'));
-  assert.ok(text.includes('data warning'));
+  assert.strictEqual(text, 'BTC | Hit\nHINT | Pending\nSOL | Miss\nOLD | Miss\n\nXRP | 72% | 1.2221-1.2345 | 12.2221 | 1.101');
+  assert.strictEqual(telegram.buildCycleMessage({ previous: [], predictions: [] }), '');
 }
 
 

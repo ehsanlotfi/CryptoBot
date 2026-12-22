@@ -218,7 +218,7 @@ function buildNoResultMessage(result, ctx, nearList, topList) {
   return lines.join('\n');
 }
 
-const PRED_LABEL = { hit: 'Hit', miss: 'Miss', pending: 'Pending', ambiguous: 'Miss', expired: 'Miss', unresolved: 'Miss' };
+const PRED_LABEL = { hit: 'Hit', miss: 'Miss', pending: 'Pending', ambiguous: 'Miss' };
 
 function pctSmart(v) {
   if (!Number.isFinite(v)) return '0';
@@ -247,12 +247,12 @@ function buildReviewMessage(predictions) {
   for (const prediction of predictions || []) {
     if (!prediction || !prediction.symbol) continue;
     const status = reviewStatus(prediction);
-    if (!status) continue;
     const time = Number.isFinite(prediction.createdAt) ? prediction.createdAt : Number.isFinite(prediction.completedAt) ? prediction.completedAt : 0;
     const existing = latest.get(prediction.symbol);
     if (!existing || time >= existing.time) latest.set(prediction.symbol, { status, time });
   }
   return [...latest.entries()]
+    .filter(([, value]) => value.status)
     .sort((a, b) => b[1].time - a[1].time || a[0].localeCompare(b[0]))
     .slice(0, 25)
     .map(([symbol, value]) => `${symbol} | ${value.status}`)

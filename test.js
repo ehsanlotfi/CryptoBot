@@ -222,7 +222,7 @@ function makeTrend(length, direction = 1) {
   assert.strictEqual(selectPredictions([mixed], [], 64, 4, {}, Date.now(), 43200000, [], 'on')[0].setup, 'CONFLUENCE');
   assert.strictEqual(selectPredictions([{ ...base, score: 78 }], [], 64, 4, {}, Date.now(), 43200000, [], 'neutral').length, 1);
   assert.strictEqual(selectPredictions([{ ...base, symbol: 'ALT', stats: { multiTfAligned: true, relativeStrength24: 2, rsi1: 58 } }], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 0);
-  assert.strictEqual(selectPredictions([{ ...base, symbol: 'BTC', score: 90, stats: { multiTfAligned: true, relativeStrength24: 0, rsi1: 58 } }], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 0);
+  assert.strictEqual(selectPredictions([{ ...base, symbol: 'BTC', score: 90, stats: { multiTfAligned: true, relativeStrength24: 0, rsi1: 58 } }], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 1);
   assert.strictEqual(selectPredictions([base], [], 64, 4, {}, Date.now(), 43200000, [], 'unknown').length, 0);
   const fallback = { ...base, symbol: 'FALLBACK', score: 59, setup: 'PULLBACK', levels: { ...base.levels, rr: 1.45 } };
   assert.strictEqual(selectPredictions([fallback], [], 64, 4, {}, Date.now(), 43200000, [], 'on').length, 1);
@@ -230,6 +230,7 @@ function makeTrend(length, direction = 1) {
   assert.strictEqual(selectPredictions([base, fallback, fallbackTwo], [], 64, 4, {}, Date.now(), 43200000, [], 'on').length, 3);
   const riskOff = { ...base, symbol: 'RELATIVE', score: 80, stats: { multiTfAligned: true, relativeStrength24: 4, rsi1: 58 } };
   assert.strictEqual(selectPredictions([riskOff], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 1);
+  assert.strictEqual(selectPredictions([{ ...riskOff, symbol: 'RELATIVE_TWO', score: 63, stats: { multiTfAligned: true, relativeStrength24: 3, rsi1: 58 } }], [], 58, 4, {}, Date.now(), 43200000, [], 'off').length, 1);
 }
 
 {
@@ -242,8 +243,22 @@ function makeTrend(length, direction = 1) {
     ],
     predictions: [{ symbol: 'XRP', score: 72, backtest: 72, entryLow: 1.2221, entryHigh: 1.2345, target: 12.2221, sl: 1.101 }],
   });
-  assert.strictEqual(text, 'BTC | Hit\nHINT | Pending\nSOL | Miss\nOLD | Miss\n\nXRP | 72% | 1.2221-1.2345 | 12.2221 | 1.101');
+  assert.strictEqual(text, 'BTC | Hit\nHINT | Pending\nSOL | Miss\n\nXRP | 72% | 1.2221-1.2345 | 12.2221 | 1.101');
   assert.strictEqual(telegram.buildCycleMessage({ previous: [], predictions: [] }), '');
+
+  const threeCurrent = telegram.buildCycleMessage({
+    previous: [
+      { symbol: 'BTC', status: 'hit', createdAt: 300 },
+      { symbol: 'HINT', status: 'pending', createdAt: 200 },
+      { symbol: 'SOL', status: 'miss', createdAt: 100 },
+    ],
+    predictions: [
+      { symbol: 'XRP', backtest: 72, entryLow: 1.2221, entryHigh: 1.2345, target: 12.2221, sl: 1.101 },
+      { symbol: 'HITE', backtest: 68, entryLow: 1.2221, entryHigh: 1.2345, target: 12.2221, sl: 1.101 },
+      { symbol: 'VVV', backtest: 65, entryLow: 1.2221, entryHigh: 1.2345, target: 12.2221, sl: 1.101 },
+    ],
+  });
+  assert.strictEqual(threeCurrent, 'BTC | Hit\nHINT | Pending\nSOL | Miss\n\nXRP | 72% | 1.2221-1.2345 | 12.2221 | 1.101\nHITE | 68% | 1.2221-1.2345 | 12.2221 | 1.101\nVVV | 65% | 1.2221-1.2345 | 12.2221 | 1.101');
 }
 
 
@@ -254,6 +269,31 @@ function makeTrend(length, direction = 1) {
   assert.deepStrictEqual(migrated.legacySymbols.BTC, { hit: 12, miss: 9 });
   assert.strictEqual(migrated.global.hit, 0);
   assert.strictEqual(migrated.global.miss, 0);
+}
+
+{
+  const candidates = [0, 1, 2, 3].map(index => ({
+    symbol: `FRESH${index}`,
+    score: 53 + index,
+    setup: 'PULLBACK',
+    stats: { multiTfAligned: false, relativeStrength24: 0.5, rsi1: 56, distFromEma20Atr: 0.5 },
+    levels: { entry: 100, entryLow: 99, entryHigh: 100, target: 103, sl: 98, rr: 1.5, atr15: 1 },
+  }));
+  const selected = selectPredictions(candidates, [], 58, 4, {}, Date.now(), 8 * 3600000, [], 'neutral');
+  assert.ok(selected.length >= 3);
+  assert.ok(selected.every(item => item.entryExpiresAt > item.createdAt));
+}
+
+{
+  const now = Date.now();
+  const oldPending = {
+    symbol: 'STALE', entry: 100, entryLow: 99, entryHigh: 100, target: 104, sl: 97,
+    atr15: 1, status: 'pending', entered: false, createdAt: now - 4 * 3600000,
+    entryExpiresAt: now - 3600000, expiresAt: now + 4 * 3600000,
+  };
+  const result = evaluatePredictions([oldPending], () => [], now, 8 * 3600000, () => 101);
+  assert.strictEqual(result.evaluated[0].status, 'expired');
+  assert.strictEqual(result.stillPending.length, 0);
 }
 
 assert.strictEqual(providers.INTERVAL_SEC['5m'], 300);

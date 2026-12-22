@@ -5,7 +5,7 @@ const path = require('path');
 const state = require('./state-file');
 const { runScan } = require('./scan');
 
-const BOT_VERSION = '4.2';
+const BOT_VERSION = '4.3';
 const REGIME_FA = { on: 'صعودی (ریسک‌آن)', neutral: 'خنثی', off: 'ریسک‌آف', unknown: 'نامشخص؛ سیگنال جدید متوقف است' };
 const EVENT_FA = { schedule: 'زمان‌بندی‌شده', workflow_dispatch: 'دستی', push: 'push' };
 

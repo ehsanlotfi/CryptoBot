@@ -5,7 +5,7 @@ const path = require('path');
 const state = require('./state-file');
 const { runScan } = require('./scan');
 
-const BOT_VERSION = '4.3';
+const BOT_VERSION = '4.4';
 const REGIME_FA = { on: 'صعودی (ریسک‌آن)', neutral: 'خنثی', off: 'ریسک‌آف', unknown: 'نامشخص؛ سیگنال جدید متوقف است' };
 const EVENT_FA = { schedule: 'زمان‌بندی‌شده', workflow_dispatch: 'دستی', push: 'push' };
 
@@ -44,7 +44,7 @@ async function main() {
     lines.push(`- صرافی: ${result.provider || '—'}`);
     lines.push(`- ارزهای بازار: ${result.topN || 0} | جفت‌ارز معتبر: ${result.matchedPairs || 0} | تحلیل موفق: ${result.analyzed || 0}`);
     lines.push(`- رژیم BTC: ${REGIME_FA[result.regime] || result.regime || '—'}`);
-    lines.push(`- پیشنهاد جدید: ${result.predictions.length} | پیش‌بینی باز: ${result.pendingCount || 0} | نتیجه بسته‌شده: ${(result.evaluated || []).length}`);
+    lines.push(`- پیشنهاد جدید: ${result.predictions.length} از هدف ${result.predictionTarget || 5} | کمبود: ${result.predictionShortfall || 0} | پیش‌بینی باز: ${result.pendingCount || 0} | نتیجه بسته‌شده: ${(result.evaluated || []).length}`);
     lines.push(`- ارسال تلگرام: ${result.telegramDelivered ? 'موفق' : 'ناموفق یا تنظیم‌نشده'} | مدت اجرا: ${(result.durationMs / 1000).toFixed(1)} ثانیه`);
     if (result.predictions.length) {
       lines.push('');

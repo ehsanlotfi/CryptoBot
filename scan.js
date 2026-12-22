@@ -96,93 +96,86 @@ function winrateFromStats(stats, symbol, setup = null, regime = null) {
 
 function selectPredictions(scored, pendingSymbols, threshold, count, stats, nowMs = Date.now(), ttlMs = 12 * 3600 * 1000, blockedSymbols = [], regime = 'unknown', entryTtlMs = 3 * 3600 * 1000) {
   const blocked = new Set([...(pendingSymbols || []), ...(blockedSymbols || [])]);
-  const eligible = [];
   const market = ['on', 'neutral', 'off', 'unknown'].includes(regime) ? regime : 'unknown';
+  const eligible = [];
+  const seen = new Set();
+  const targetCount = Math.max(5, Math.min(10, Number.isFinite(count) ? count : 5));
+  const minRR = Math.max(1.15, Number.isFinite(config.MIN_RISK_REWARD) ? config.MIN_RISK_REWARD : 1.2);
+
   for (const raw of scored || []) {
-    if (!raw || !raw.symbol || !raw.levels || !Number.isFinite(raw.score) || blocked.has(raw.symbol)) continue;
+    if (!raw || !raw.symbol || blocked.has(raw.symbol) || seen.has(raw.symbol) || !raw.levels || !Number.isFinite(raw.score)) continue;
     const levels = raw.levels;
-    const rr = levels.rr;
-    if (!Number.isFinite(rr) || rr < Math.max(config.MIN_RISK_REWARD, 1.4)) continue;
+    const entryLow = levels.entryLow;
+    const entryHigh = levels.entryHigh;
+    const entry = Number.isFinite(levels.entry) ? levels.entry : entryHigh;
+    const target = levels.target;
+    const sl = levels.sl;
+    if (![entryLow, entryHigh, entry, target, sl].every(Number.isFinite)) continue;
+    if (!(entryLow > 0 && entryHigh >= entryLow && entry > sl && sl < entryLow && target > entryHigh && sl > 0)) continue;
+    const rr = Number.isFinite(levels.rr) ? levels.rr : (target - entry) / (entry - sl);
+    if (!Number.isFinite(rr) || rr < minRR) continue;
+
     const metrics = raw.stats || {};
     const relative = metrics.relativeStrength24;
-    const aligned = metrics.multiTfAligned === true;
     const rsi = metrics.rsi1;
     const dist = metrics.distFromEma20Atr;
-    const volumeConfirmed = Number.isFinite(metrics.volRatio) && metrics.volRatio >= 1.25;
-    if (Number.isFinite(dist) && (dist > 3.8 || dist < -2.5)) continue;
-    if (Number.isFinite(rsi) && (rsi < 32 || rsi > 76)) continue;
-    if (Number.isFinite(relative) && relative < -4) continue;
+    const aligned = metrics.multiTfAligned === true;
+    const volumeRatio = metrics.volRatio;
+    const adx = metrics.adx1;
+    if (Number.isFinite(rsi) && (rsi < 30 || rsi > 80)) continue;
+    if (Number.isFinite(dist) && (dist < -3.2 || dist > 4.8)) continue;
+    if (Number.isFinite(relative) && relative < -7) continue;
+    if (raw.score < 42) continue;
+
     let setup = raw.setup;
     if (setup === 'MIXED') {
-      if (!(aligned && Number.isFinite(rsi) && rsi >= 44 && rsi <= 72 && raw.score >= 54)) continue;
+      const mixedConfirmation = aligned
+        || (Number.isFinite(rsi) && rsi >= 38 && rsi <= 76 && raw.score >= 50)
+        || (Number.isFinite(relative) && relative >= 0 && Number.isFinite(rsi) && rsi >= 38 && rsi <= 76)
+        || (Number.isFinite(volumeRatio) && volumeRatio >= 1.05 && Number.isFinite(rsi) && rsi >= 38 && rsi <= 76);
+      if (!mixedConfirmation) continue;
       setup = 'CONFLUENCE';
     }
     if (!['BREAKOUT', 'PULLBACK', 'OVERSOLD', 'TREND_CONT', 'CONFLUENCE'].includes(setup)) continue;
-    const breakoutQuality = setup === 'BREAKOUT' && volumeConfirmed && Number.isFinite(rsi) && rsi < 74;
-    const pullbackQuality = setup === 'PULLBACK' && Number.isFinite(rsi) && rsi >= 40 && rsi <= 70 && (!Number.isFinite(relative) || relative >= -0.5);
-    const trendQuality = setup === 'TREND_CONT' && aligned && (!Number.isFinite(metrics.adx1) || metrics.adx1 >= 18);
-    const oversoldQuality = setup === 'OVERSOLD' && Number.isFinite(rsi) && rsi <= 42 && aligned;
-    const quality = aligned || breakoutQuality || (pullbackQuality && Number.isFinite(relative) && relative >= 0) || trendQuality || oversoldQuality;
-    let tier = null;
+
+    const healthyRsi = Number.isFinite(rsi) && rsi >= 38 && rsi <= 74;
+    const relativePositive = Number.isFinite(relative) && relative >= 0;
+    const volumeConfirmed = Number.isFinite(volumeRatio) && volumeRatio >= 1.05;
+    const trendConfirmed = Number.isFinite(adx) && adx >= 18;
+    const confirmation = aligned || (healthyRsi && relativePositive) || (healthyRsi && volumeConfirmed) || (healthyRsi && trendConfirmed) || (raw.score >= 54 && healthyRsi);
+    if (!confirmation) continue;
+
+    let tier = 4;
     if (market === 'on') {
-      if (raw.score >= Math.max(66, threshold + 8) && rr >= 1.65 && quality) tier = 0;
-      else if (raw.score >= Math.max(59, threshold + 1) && rr >= 1.5 && quality) tier = 1;
-      else if (raw.score >= Math.max(54, threshold - 4) && rr >= 1.4 && quality && (!Number.isFinite(relative) || relative >= -1.5)) tier = 2;
-      else if (raw.score >= 52 && rr >= 1.4 && aligned && Number.isFinite(relative) && relative >= 1.5 && Number.isFinite(rsi) && rsi >= 40 && rsi <= 70) tier = 3;
+      if (raw.score >= Math.max(70, threshold + 15) && rr >= 1.7 && confirmation) tier = 0;
+      else if (raw.score >= Math.max(62, threshold + 7) && rr >= 1.5 && confirmation) tier = 1;
+      else if (raw.score >= Math.max(54, threshold - 1) && rr >= 1.35 && confirmation) tier = 2;
+      else if (raw.score >= 47 && rr >= minRR) tier = 3;
     } else if (market === 'neutral') {
-      if (raw.score >= Math.max(67, threshold + 9) && rr >= 1.7 && aligned && (!Number.isFinite(relative) || relative >= 0)) tier = 0;
-      else if (raw.score >= Math.max(60, threshold + 2) && rr >= 1.5 && quality && (!Number.isFinite(relative) || relative >= -0.5)) tier = 1;
-      else if (raw.score >= Math.max(56, threshold - 2) && rr >= 1.4 && quality && (!Number.isFinite(relative) || relative >= 0)) tier = 2;
-      else if (raw.score >= 54 && rr >= 1.4 && aligned && Number.isFinite(relative) && relative >= 1.5 && Number.isFinite(rsi) && rsi >= 42 && rsi <= 68) tier = 3;
+      if (raw.score >= Math.max(70, threshold + 16) && rr >= 1.7 && aligned) tier = 0;
+      else if (raw.score >= Math.max(62, threshold + 8) && rr >= 1.5 && confirmation) tier = 1;
+      else if (raw.score >= Math.max(54, threshold + 2) && rr >= 1.35 && confirmation) tier = 2;
+      else if (raw.score >= 46 && rr >= minRR) tier = 3;
     } else if (market === 'off') {
       const major = raw.symbol === 'BTC' || raw.symbol === 'ETH';
-      if (major && raw.score >= 67 && rr >= 1.65 && aligned) tier = 0;
-      else if (!major && raw.score >= 69 && rr >= 1.7 && aligned && Number.isFinite(relative) && relative >= 5) tier = 0;
-      else if (!major && raw.score >= 65 && rr >= 1.55 && aligned && Number.isFinite(relative) && relative >= 4) tier = 1;
-      else if (!major && raw.score >= 62 && rr >= 1.5 && (aligned || breakoutQuality) && Number.isFinite(relative) && relative >= 2.5 && (!Number.isFinite(rsi) || rsi <= 70)) tier = 2;
+      if (major && raw.score >= 68 && rr >= 1.6 && aligned) tier = 0;
+      else if (!major && raw.score >= 68 && rr >= 1.6 && aligned && Number.isFinite(relative) && relative >= 4) tier = 0;
+      else if (!major && raw.score >= 61 && rr >= 1.4 && confirmation && Number.isFinite(relative) && relative >= 1.5) tier = 1;
+      else if (!major && raw.score >= 54 && rr >= 1.3 && confirmation && Number.isFinite(relative) && relative >= 0.5) tier = 2;
+      else if (raw.score >= 50 && rr >= minRR && (major || (Number.isFinite(relative) && relative >= 0))) tier = 3;
     } else {
-      const major = raw.symbol === 'BTC' || raw.symbol === 'ETH';
-      if (major && raw.score >= 70 && rr >= 1.7 && aligned) tier = 1;
-      else if (!major && raw.score >= 68 && rr >= 1.65 && aligned && Number.isFinite(relative) && relative >= 4) tier = 1;
+      if (raw.score >= 70 && rr >= 1.65 && aligned) tier = 0;
+      else if (raw.score >= 62 && rr >= 1.45 && confirmation) tier = 1;
+      else if (raw.score >= 54 && rr >= 1.3 && confirmation) tier = 2;
+      else if (raw.score >= 48 && rr >= minRR) tier = 3;
     }
-    if (tier === null) continue;
-    eligible.push({ raw, setup, tier, relative: Number.isFinite(relative) ? relative : -Infinity });
+
+    eligible.push({ raw, setup, tier, relative: Number.isFinite(relative) ? relative : -Infinity, rr });
+    seen.add(raw.symbol);
   }
-  const minimum = Math.min(config.PREDICTION_MIN_COUNT, count);
-  if (eligible.length < minimum && (market === 'on' || market === 'neutral')) {
-    const selectedSymbols = new Set(eligible.map(item => item.raw.symbol));
-    const minScore = market === 'on' ? Math.max(50, threshold - 8) : Math.max(53, threshold - 5);
-    for (const raw of scored || []) {
-      if (!raw || !raw.symbol || selectedSymbols.has(raw.symbol) || blocked.has(raw.symbol) || !raw.levels || !Number.isFinite(raw.score)) continue;
-      const metrics = raw.stats || {};
-      const relative = metrics.relativeStrength24;
-      const rsi = metrics.rsi1;
-      const rr = raw.levels.rr;
-      const aligned = metrics.multiTfAligned === true;
-      const dist = metrics.distFromEma20Atr;
-      if (raw.score < minScore || !Number.isFinite(rr) || rr < 1.4) continue;
-      if (Number.isFinite(rsi) && (rsi < 38 || rsi > 72)) continue;
-      if (Number.isFinite(dist) && (dist < -2 || dist > 3.2)) continue;
-      if (Number.isFinite(relative) && relative < (market === 'on' ? -1.5 : -0.5)) continue;
-      let setup = raw.setup;
-      if (setup === 'MIXED') {
-        if (!(aligned && Number.isFinite(rsi) && rsi >= 44 && rsi <= 70)) continue;
-        setup = 'CONFLUENCE';
-      }
-      if (!['BREAKOUT', 'PULLBACK', 'OVERSOLD', 'TREND_CONT', 'CONFLUENCE'].includes(setup)) continue;
-      const hasConfirmation = aligned
-        || (setup === 'BREAKOUT' && Number.isFinite(metrics.volRatio) && metrics.volRatio >= 1.1)
-        || (setup === 'PULLBACK' && Number.isFinite(rsi) && rsi >= 40 && rsi <= 70)
-        || (setup === 'TREND_CONT' && Number.isFinite(metrics.adx1) && metrics.adx1 >= 18)
-        || (setup === 'OVERSOLD' && Number.isFinite(rsi) && rsi <= 42 && aligned);
-      if (!hasConfirmation) continue;
-      eligible.push({ raw, setup, tier: 4, relative: Number.isFinite(relative) ? relative : -Infinity });
-      selectedSymbols.add(raw.symbol);
-      if (eligible.length >= minimum) break;
-    }
-  }
-  eligible.sort((a, b) => a.tier - b.tier || b.raw.score - a.raw.score || b.raw.levels.rr - a.raw.levels.rr || b.relative - a.relative);
-  return eligible.slice(0, count).map(({ raw: item, setup }) => {
+
+  eligible.sort((a, b) => a.tier - b.tier || b.raw.score - a.raw.score || b.rr - a.rr || b.relative - a.relative);
+  return eligible.slice(0, targetCount).map(({ raw: item, setup }) => {
     const historical = winrateData(stats, item.symbol, setup, market);
     const backtest = Number.isFinite(historical.winrate) ? historical.winrate : item.score;
     return {
@@ -461,6 +454,9 @@ async function runScan(opts = {}) {
     state.setPredStats(stats);
     state.setLastSignals(lastSignals);
     result.predictions = newPredictions;
+    result.predictionTarget = Math.max(5, config.PREDICTION_COUNT);
+    result.predictionShortfall = Math.max(0, result.predictionTarget - newPredictions.length);
+    if (result.predictionShortfall > 0) log(`تعداد پیشنهاد معتبر کمتر از هدف است: ${newPredictions.length}/${result.predictionTarget}`);
     result.reviewEvaluated = evaluation.evaluated.map(item => `${item.symbol}:${item.status}`);
     result.pendingCount = evaluation.stillPending.length + newPredictions.length;
     result.evaluated = evaluation.evaluated;

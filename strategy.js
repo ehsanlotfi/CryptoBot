@@ -427,7 +427,7 @@ const S15 = {
   swing: 72,
   minStopAtr: 0.85,
   maxStopAtr: 4,
-  minRR: 1.45,
+  minRR: 1.25,
   maxTargetRR: 3.1,
 };
 
@@ -446,21 +446,33 @@ function buildLevels15m(data, currentPrice = null) {
   const resistance = Math.max(...resistanceBars.map(item => item.h));
   const support = Math.min(...supportBars.map(item => item.l));
   const swingLow = Math.min(...swingBars.map(item => item.l));
-  const entryLow = Math.max(swingLow, referencePrice - 0.2 * atrValue);
-  const entryHigh = referencePrice + 0.05 * atrValue;
+  let entryLow = Math.max(swingLow, referencePrice - 0.2 * atrValue);
+  let entryHigh = referencePrice + 0.05 * atrValue;
   if (!(entryLow > 0 && entryHigh > entryLow)) return null;
-  const entry = entryHigh;
+  let entry = entryHigh;
   const structuralStop = support - 0.12 * atrValue;
   const volatilityStop = entry - S15.minStopAtr * atrValue;
   const sl = Math.min(structuralStop, volatilityStop);
-  const risk = entry - sl;
-  const riskAtr = risk / atrValue;
+  let risk = entry - sl;
+  let riskAtr = risk / atrValue;
   if (!(risk > 0) || riskAtr > S15.maxStopAtr || risk / entry > 0.05) return null;
   const minimumTarget = entry + S15.minRR * risk;
   let target = entry + 1.8 * risk;
   if (resistance > entry) {
-    const structuralTarget = resistance - 0.03 * atrValue;
-    if (structuralTarget < minimumTarget) return null;
+    let structuralTarget = resistance - 0.03 * atrValue;
+    if (structuralTarget < minimumTarget) {
+      const pullbackHigh = Math.min(referencePrice - 0.25 * atrValue, resistance - 0.55 * atrValue);
+      const pullbackLow = Math.max(swingLow, pullbackHigh - 0.3 * atrValue);
+      if (!(pullbackHigh > pullbackLow && pullbackLow > sl)) return null;
+      entryLow = pullbackLow;
+      entryHigh = pullbackHigh;
+      entry = entryHigh;
+      risk = entry - sl;
+      riskAtr = risk / atrValue;
+      if (!(risk > 0) || riskAtr > S15.maxStopAtr || risk / entry > 0.05) return null;
+      structuralTarget = resistance - 0.03 * atrValue;
+      if (structuralTarget < entry + S15.minRR * risk) return null;
+    }
     target = Math.min(structuralTarget, entry + S15.maxTargetRR * risk);
   }
   target = Math.min(target, entry * 1.09);

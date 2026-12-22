@@ -94,6 +94,14 @@ function makeTrend(length, direction = 1) {
   assert.ok(levels.target > levels.entryHigh);
   assert.ok(levels.rr >= 1.8);
   assert.strictEqual(strategy.buildLevels15m({ '15m': candles }, 103), null);
+  const nearResistance = Array.from({ length: 210 }, (_, index) => makeCandle(index * 900000, 100, 100.5, 99.5, 100.1, 100));
+  nearResistance[175].h = 100.8;
+  const pullbackLevels = strategy.buildLevels15m({ '15m': nearResistance }, 100.1);
+  assert.ok(pullbackLevels);
+  assert.ok(pullbackLevels.entryHigh < 100.1);
+  assert.ok(pullbackLevels.sl < pullbackLevels.entryLow);
+  assert.ok(pullbackLevels.target > pullbackLevels.entryHigh);
+  assert.ok(pullbackLevels.rr >= strategy.S15.minRR);
 }
 
 {
@@ -221,9 +229,9 @@ function makeTrend(length, direction = 1) {
   const mixed = { ...base, setup: 'MIXED', score: 80 };
   assert.strictEqual(selectPredictions([mixed], [], 64, 4, {}, Date.now(), 43200000, [], 'on')[0].setup, 'CONFLUENCE');
   assert.strictEqual(selectPredictions([{ ...base, score: 78 }], [], 64, 4, {}, Date.now(), 43200000, [], 'neutral').length, 1);
-  assert.strictEqual(selectPredictions([{ ...base, symbol: 'ALT', stats: { multiTfAligned: true, relativeStrength24: 2, rsi1: 58 } }], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 0);
+  assert.strictEqual(selectPredictions([{ ...base, symbol: 'ALT', stats: { multiTfAligned: true, relativeStrength24: 2, rsi1: 58 } }], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 1);
   assert.strictEqual(selectPredictions([{ ...base, symbol: 'BTC', score: 90, stats: { multiTfAligned: true, relativeStrength24: 0, rsi1: 58 } }], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 1);
-  assert.strictEqual(selectPredictions([base], [], 64, 4, {}, Date.now(), 43200000, [], 'unknown').length, 0);
+  assert.strictEqual(selectPredictions([base], [], 64, 4, {}, Date.now(), 43200000, [], 'unknown').length, 1);
   const fallback = { ...base, symbol: 'FALLBACK', score: 59, setup: 'PULLBACK', levels: { ...base.levels, rr: 1.45 } };
   assert.strictEqual(selectPredictions([fallback], [], 64, 4, {}, Date.now(), 43200000, [], 'on').length, 1);
   const fallbackTwo = { ...fallback, symbol: 'FALLBACK_TWO', score: 58 };
@@ -296,6 +304,36 @@ function makeTrend(length, direction = 1) {
   assert.strictEqual(result.stillPending.length, 0);
 }
 
+
+{
+  const candidates = Array.from({ length: 8 }, (_, index) => ({
+    symbol: `MIN${index}`,
+    score: 50 + index,
+    setup: 'PULLBACK',
+    stats: { multiTfAligned: true, relativeStrength24: 1 + index * 0.1, rsi1: 54 + index, distFromEma20Atr: 0.4, volRatio: 1.1, adx1: 22 },
+    levels: { entry: 100, entryLow: 99.5, entryHigh: 100, target: 103, sl: 98, rr: 1.5, atr15: 1 },
+  }));
+  for (const regime of ['on', 'neutral', 'off', 'unknown']) {
+    const selected = selectPredictions(candidates, [], 52, 5, {}, Date.now(), 6 * 3600000, [], regime, 3600000);
+    assert.strictEqual(selected.length, 5);
+    assert.strictEqual(new Set(selected.map(item => item.symbol)).size, 5);
+  }
+}
+
+{
+  const candidates = Array.from({ length: 5 }, (_, index) => ({
+    symbol: `MSG${index}`,
+    backtest: 60 + index,
+    entryLow: 1.1,
+    entryHigh: 1.2,
+    target: 1.5,
+    sl: 1.0,
+  }));
+  const message = telegram.buildCycleMessage({ previous: [{ symbol: 'BTC', status: 'pending', createdAt: 1 }], predictions: candidates });
+  assert.strictEqual(message.split('\n\n')[1].split('\n').length, 5);
+  assert.ok(message.startsWith('BTC | Pending\n\nMSG0 | 60%'));
+}
+
 assert.strictEqual(providers.INTERVAL_SEC['5m'], 300);
 {
   const ordered = providers.cleanRows([
@@ -326,4 +364,4 @@ assert.strictEqual(providers.INTERVAL_SEC['5m'], 300);
   const result = evaluatePredictions([prediction], () => [makeCandle(start, 100.5, 103, 99.5, 102.5)], start + 300000);
   assert.strictEqual(result.evaluated[0].status, 'ambiguous');
 }
-console.log('تمام آزمون‌های محاسبات، رژیم بازار، سطوح، پایش ۵ دقیقه‌ای و چرخهٔ پیش‌بینی با موفقیت پاس شدند.');
+console.log('تمام آزمون‌های محاسبات، رژیم بازار، سطوح، انتخاب حداقل پنج نامزد، پایش ۵ دقیقه‌ای و قالب دو‌بخشی تلگرام با موفقیت پاس شدند.');

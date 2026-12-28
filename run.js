@@ -1,125 +1,146 @@
+#!/usr/bin/env node
 'use strict';
+// Iran Funds Monitor v3.1 — scan ALL funds, shared-stock report, ALWAYS send (no dedup).
 
-const fs = require('fs');
-const state = require('./state-file');
-const config = require('./config');
-const { runScan } = require('./scan');
-const { sendTelegram, buildOverlapMessage, buildHeartbeatMessage, buildErrorMessage, overlapLine } = require('./telegram');
+const TOKEN = process.env.TG_BOT_TOKEN || '';
+const CHATS = (process.env.TG_CHAT_ID || '').split(',').map(s => s.trim()).filter(Boolean);
+const FORCE = String(process.env.FORCE_RUN || '').toLowerCase() === 'true';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+const log = (...a) => console.log('[bot]', new Date().toISOString(), ...a);
+const FA = n => String(n).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const norm = s => String(s || '').replace(/\u064A/g, 'ی').replace(/\u0643/g, 'ک').replace(/\u200c/g, ' ').replace(/\s+/g, ' ').trim();
+const NOT_EQUITY = /(اوراق|سپرده|نقد|طلا|سکه|صندوق|اختیار|اجاره|گواهی|تعهد|شاخص|درآمد ثابت|واحد|مشارکت|گزارش|هزینه|حساب)/;
 
-const BOT_VERSION = '1.0';
-const EVENT_FA = { schedule: 'زمان‌بندی‌شده', workflow_dispatch: 'دستی', push: 'push' };
-
-// ساعت معاملهٔ بورس تهران: شنبه تا چهارشنبه 08:30–12:30 به وقت ایران (UTC+3:30)
-// این گیت فقط وقتی SKIP_MARKET_CLOSED=1 مؤثر است؛ پیش‌فرض خاموش است چون گزارش‌های ماهانه
-// معمولاً بعد از تعطیلی بازار منتشر می‌شوند.
-function isTseMarketOpen(now = new Date()) {
-  const iran = new Date(now.getTime() + 3.5 * 3600 * 1000);
-  const day = iran.getUTCDay(); // 0=یکشنبه ... 4=پنجشنبه 5=جمعه 6=شنبه
-  if (day === 5 || day === 4) return false; // پنجشنبه/جمعه تعطیل
-  const minutes = iran.getUTCHours() * 60 + iran.getUTCMinutes();
-  return minutes >= 8 * 60 + 15 && minutes <= 13 * 60 + 15;
+async function getJSON(url, timeout = 15000) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), timeout);
+  try {
+    const r = await fetch(url, { signal: c.signal, headers: { 'User-Agent': UA, Referer: 'https://www.fipiran.ir/', Accept: 'application/json,text/plain,*/*' } });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return JSON.parse(await r.text());
+  } finally { clearTimeout(t); }
 }
 
-function signatureOf(topList) {
-  return topList.map(e => `${e.symbol}:${e.count}`).join('|');
+function deepLists(v, out = []) {
+  if (Array.isArray(v)) {
+    const objs = v.filter(x => x && typeof x === 'object');
+    if (objs.length) out.push(objs);
+    objs.forEach(x => deepLists(x, out));
+  } else if (v && typeof v === 'object') {
+    Object.values(v).forEach(x => deepLists(x, out));
+  }
+  return out;
 }
 
-async function main() {
-  const runEvent = EVENT_FA[process.env.RUN_EVENT] || process.env.RUN_EVENT || 'نامشخص';
-  console.log(`[bot] بات اشتراک صندوق‌های اهرمی — نسخه ${BOT_VERSION} | اجرا: ${runEvent}`);
+function inIranSession(now = new Date()) {
+  const th = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Tehran' }));
+  const min = th.getHours() * 60 + th.getMinutes();
+  return [6, 0, 1, 2, 3].includes(th.getDay()) && min >= 8 * 60 + 30 && min <= 12 * 60 + 30;
+}
 
-  if (config.SKIP_MARKET_CLOSED && !isTseMarketOpen()) {
-    console.log('[bot] بازار بورس تهران بسته است (SKIP_MARKET_CLOSED=1) — اجرا بدون کاری خاتمه یافت');
-    return;
+async function getFunds() {
+  const srcs = [
+    'https://www.fipiran.ir/api/v1/fund/all',
+    'https://www.fipiran.com/api/v1/fund/all',
+    'https://cdn.tsetmc.com/api/Fund/GetFunds/0',
+    'https://cdn.tsetmc.com/api/Fund/GetFunds/1',
+  ];
+  for (const u of srcs) {
+    try {
+      const lists = deepLists(await getJSON(u));
+      const best = lists.filter(l => l.length > 0).sort((a, b) => b.length - a.length)[0];
+      const funds = (best || []).map(f => ({
+        regNo: f.regNo || f.regno || f.fundRegNo || null,
+        name: norm(f.fundName || f.name || f.lVal30 || ''),
+        sym: norm(f.symbol || f.lVal18AFC || f.shortName || ''),
+      })).filter(f => f.regNo && (f.name || f.sym));
+      if (funds.length > 20) { log('fund list:', funds.length, '<-', u); return funds; }
+    } catch (e) { log('list fail:', u, e.message); }
   }
+  return [];
+}
 
-  const data = state.load();
-  const result = await runScan({ log: (...args) => console.log('[bot]', ...args), stateData: data });
-
-  if (!result.ok) {
-    console.error('[bot] اسکن ناموفق:', result.error);
-    const msg = buildErrorMessage([result.error, ...(result.errors || [])]);
-    const tg = await sendTelegram(msg);
-    console.log('[bot] ارسال پیام خطا:', tg.sent ? 'موفق' : tg.reason);
-    state.save();
-    process.exitCode = 1;
-    return;
+async function getHoldings(f) {
+  const base = f.regNo;
+  const urls = [
+    `https://www.fipiran.ir/api/v1/fund/assetallocation/${base}`,
+    `https://www.fipiran.com/api/v1/fund/assetallocation/${base}`,
+    `https://fundengine.fipiran.ir/api/v1/fund/assetallocation/${base}`,
+  ];
+  for (const u of urls) {
+    try {
+      const lists = deepLists(await getJSON(u, 12000));
+      const rows = lists.filter(l => l.length > 0).sort((a, b) => b.length - a.length)[0] || [];
+      const eq = rows.map(r => ({
+        name: norm(r.symbol || r.assetSymbol || r.lVal18AFC || r.assetName || r.name || ''),
+        type: norm(r.assetType || r.type || r.assetTypeName || ''),
+      }))
+        .filter(x => x.name.length > 1)
+        .filter(x => x.type ? /سهام/.test(x.type) : !NOT_EQUITY.test(x.name))
+        .map(x => x.name);
+      if (eq.length) { log('holdings:', f.name || f.sym, eq.length, 'stocks'); return eq; }
+    } catch (e) { log('hold fail:', f.name || f.sym, u.slice(0, 55), e.message); }
   }
+  return [];
+}
 
-  const now = Date.now();
-  const signature = signatureOf(result.topList);
-  const changed = data.lastSignature === null || signature !== data.lastSignature;
-
-  let message = null;
-  let kind = 'none';
-  if (changed || config.SEND_IF_UNCHANGED) {
-    message = buildOverlapMessage(result);
-    kind = 'list';
-  } else {
-    const heartbeatDue = (now - (data.lastHeartbeatAt || 0)) >= config.HEARTBEAT_HOURS * 3600 * 1000;
-    if (heartbeatDue) {
-      message = buildHeartbeatMessage({ ...result, changedAt: data.lastSentAt || null });
-      kind = 'heartbeat';
+async function pool(items, worker, size = 4) {
+  let i = 0;
+  const out = new Array(items.length);
+  await Promise.all(Array.from({ length: size }, async () => {
+    while (i < items.length) {
+      const idx = i++;
+      try { out[idx] = await worker(items[idx]); } catch (e) { log('pool err', e.message); out[idx] = []; }
     }
-  }
+  }));
+  return out;
+}
 
-  let telegramResult = null;
-  if (message) {
-    telegramResult = await sendTelegram(message);
-    console.log(`[bot] ارسال تلگرام (${kind}): ${telegramResult.sent ? 'موفق' : telegramResult.reason}`);
-    if (telegramResult.note) console.log('[bot] نکته:', telegramResult.note);
-    if (!telegramResult.sent) result.errors.push(`ارسال تلگرام ناموفق: ${telegramResult.reason}`);
-  } else {
-    console.log('[bot] لیست نسبت به آخرین ارسال تغییری نکرده — پیام جدیدی فرستاده نشد');
-  }
-
-  if (kind === 'list' && telegramResult && telegramResult.sent) {
-    data.lastSignature = signature;
-    data.lastSentAt = now;
-    data.lastHeartbeatAt = now;
-  } else if (kind === 'heartbeat' && telegramResult && telegramResult.sent) {
-    data.lastHeartbeatAt = now;
-  }
-  state.save();
-
-  console.log(`[bot] صندوق=${result.fundsCount} | اشتراک=${result.overlapSize} | لیست=${result.topList.length} | مدت=${(result.durationMs / 1000).toFixed(1)}s`);
-  console.log('--- پیام ---');
-  console.log(message || '(پیامی ارسال نشد)');
-  console.log('---');
-
-  // خلاصهٔ اجرا در GitHub Actions Summary
-  const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-  if (summaryPath) {
-    const lines = [];
-    lines.push(`## بات اشتراک صندوق‌های اهرمی ${BOT_VERSION}`);
-    lines.push('');
-    lines.push(`- زمان: ${new Date().toISOString()} | نوع اجرا: ${runEvent}`);
-    lines.push(`- صندوق‌های بررسی‌شده: ${result.fundsCount} | گزارش‌ها: ${result.reportMonths || '—'}`);
-    lines.push(`- لیست ارسال‌شده: ${kind === 'none' ? 'تغییری نکرده (بدون پیام)' : kind === 'heartbeat' ? 'پیام وضعیت (heartbeat)' : telegramResult && telegramResult.sent ? 'موفق ✅' : 'ناموفق ❌'}`);
-    lines.push('');
-    lines.push('| رتبه | نماد | تعداد صندوق | وزن کل | صندوق‌ها |');
-    lines.push('|---|---|---:|---:|---|');
-    for (let i = 0; i < result.topList.length; i++) {
-      const e = result.topList[i];
-      lines.push(`| ${i + 1} | ${e.symbol} | ${e.count} | ${e.totalWeight.toFixed(1)}٪ | ${e.funds.join('، ')} |`);
-    }
-    lines.push('');
-    lines.push('### پرتفوی صندوق‌ها');
-    lines.push('');
-    lines.push('| صندوق | تاریخ گزارش | تعداد ردیف |');
-    lines.push('|---|---|---:|');
-    for (const f of result.fundSummary || []) lines.push(`| ${f.name} | ${f.reportDate} | ${f.rows} |`);
-    if (result.errors.length) {
-      lines.push('');
-      lines.push('### هشدارها');
-      for (const e of result.errors.slice(0, 10)) lines.push(`- ${e}`);
-    }
-    fs.appendFileSync(summaryPath, lines.join('\n') + '\n');
+async function send(text) {
+  if (!TOKEN || !CHATS.length) { log('missing TG secrets'); return; }
+  for (const id of CHATS) {
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${TOKEN}/sendMessage`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: id, text }),
+      });
+      log('sent:', id, r.ok ? 'OK' : 'HTTP ' + r.status);
+    } catch (e) { log('send fail:', id, e.message); }
+    await sleep(300);
   }
 }
 
-main().catch(error => {
-  console.error('[bot] خطای توقف‌کننده:', error.message);
-  try { state.save(); } catch { /* ignore */ }
-  process.exitCode = 1;
+(async () => {
+  log('v3.1 start');
+  if (!TOKEN || !CHATS.length) { log('FATAL: set TG_BOT_TOKEN / TG_CHAT_ID secrets'); process.exit(1); }
+  if (!FORCE && !inIranSession()) { log('outside Iran trading session (Sat-Wed 08:30-12:30) — skip'); return; }
+  const funds = await getFunds();
+  const shares = new Map();
+  let checked = 0;
+  const results = await pool(funds, async (f) => {
+    await sleep(100);
+    return { fund: f, eq: await getHoldings(f) };
+  });
+  for (const { fund, eq } of results) {
+    if (eq.length) checked++;
+    for (const s of new Set(eq)) {
+      if (!shares.has(s)) shares.set(s, new Set());
+      shares.get(s).add(fund.regNo);
+    }
+  }
+  const rows = [...shares.entries()]
+    .map(([sym, fs]) => ({ sym, n: fs.size }))
+    .filter(r => r.n >= 2)
+    .sort((a, b) => b.n - a.n || a.sym.localeCompare(b.sym, 'fa'))
+    .slice(0, 10);
+  log('checked:', checked, '/', funds.length, '| shared stocks:', rows.length);
+  let msg = `بررسی شد: ${FA(funds.length)} صندوق\n`;
+  msg += rows.length
+    ? rows.map(r => `${r.sym} (${FA(r.n)} صندوق)`).join('\n')
+    : (checked ? 'دارایی مشترکی یافت نشد' : 'دریافت داده صندوق‌ها ناموفق بود');
+  await send(msg);
+})().catch(async e => {
+  log('FATAL:', e.message);
+  try { await send('خطا: ' + e.message); } catch (_) { /* ignore */ }
 });

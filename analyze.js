@@ -84,7 +84,8 @@ function rankOverlap(overlapMap, { topN = config.TOP_N, minFunds = config.MIN_FU
   const list = [...overlapMap.values()]
     .filter(e => e.count >= Math.max(1, minFunds))
     .sort((a, b) => (b.count - a.count) || (b.totalWeight - a.totalWeight) || a.symbol.localeCompare(b.symbol, 'fa'));
-  return list.slice(0, Math.max(1, topN));
+  if (!Number.isFinite(topN) || topN <= 0) return list;
+  return list.slice(0, topN);
 }
 
 // ---------- تاریخ گزارش شمسی ----------

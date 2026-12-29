@@ -43,9 +43,10 @@ async function getJson(url, { timeoutMs = config.HTTP_TIMEOUT_MS, retries = conf
 }
 
 // صفحه‌بندی کامل PostgREST (بیشینهٔ پیش‌فرض سرویس ممکن است ۱۰۰۰ ردیف باشد)
-async function getJsonPaged(table, query, { timeoutMs, retries, pageSize = 1000, maxPages = 10 } = {}) {
+async function getJsonPaged(table, query, { timeoutMs, retries, pageSize = 1000, maxPages = config.MAX_PAGES } = {}) {
   const out = [];
-  for (let page = 0; page < maxPages; page++) {
+  const limitPages = Number.isFinite(maxPages) && maxPages > 0 ? maxPages : Infinity;
+  for (let page = 0; page < limitPages; page++) {
     const offset = page * pageSize;
     const url = `${config.FUNDBASE_URL}/${table}?${query}${query ? '&' : ''}limit=${pageSize}&offset=${offset}`;
     const rows = await getJson(url, { timeoutMs, retries });

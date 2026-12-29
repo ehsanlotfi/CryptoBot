@@ -1,10 +1,9 @@
 'use strict';
 
-// ---------- دریافت داده از سرویس fundbase (منبع گزارش‌های ماهانهٔ صندوق‌ها) ----------
-// سه منبع داده در همین سرویس استفاده می‌شود:
-//   1) funds                     → فهرست صندوق‌های دستهٔ «سهامی اهرمی»
-//   2) fund_portfolio_holdings   → سهام هر صندوق + وزن + تاریخ گزارش ماهانه
-//   3) unique_portfolio_symbols  → طبقه‌بندی نمادها (برای حذف ETF/آپشن/اوراق/سپرده)
+// ---------- دریافت داده از سرویس fundbase ----------
+// 1) funds                     → فهرست صندوق‌ها
+// 2) fund_portfolio_holdings   → سهام هر صندوق + وزن + تاریخ گزارش
+// 3) unique_portfolio_symbols  → طبقه‌بندی نمادها
 
 const config = require('./config');
 
@@ -26,7 +25,6 @@ async function getJson(url, { timeoutMs = config.HTTP_TIMEOUT_MS, retries = conf
       try { json = JSON.parse(text); } catch { json = null; }
       if (!res.ok) {
         const detail = (json && (json.message || json.hint)) || text.slice(0, 120);
-        // 404/400 خطای منطقی است؛ تلاش مجدد فایده ندارد ولی برای خطاهای گذرا (5xx/429) بله
         if (res.status === 400 || res.status === 404) {
           throw new Error(`HTTP ${res.status} از ${new URL(url).pathname}: ${detail}`);
         }
@@ -42,7 +40,7 @@ async function getJson(url, { timeoutMs = config.HTTP_TIMEOUT_MS, retries = conf
   throw lastError || new Error('دریافت ناموفق');
 }
 
-// صفحه‌بندی کامل PostgREST (بیشینهٔ پیش‌فرض سرویس ممکن است ۱۰۰۰ ردیف باشد)
+// صفحه‌بندی کامل PostgREST بدون سقف صفحه وقتی maxPages <= 0 است
 async function getJsonPaged(table, query, { timeoutMs, retries, pageSize = 1000, maxPages = config.MAX_PAGES } = {}) {
   const out = [];
   const limitPages = Number.isFinite(maxPages) && maxPages > 0 ? maxPages : Infinity;
@@ -56,8 +54,6 @@ async function getJsonPaged(table, query, { timeoutMs, retries, pageSize = 1000,
   return out;
 }
 
-// ---------- فهرست صندوق‌های اهرمی ----------
-// از جدول funds بر اساس دستهٔ «در سهام-سهامی اهرمی»؛ اگر سرویس جواب نداد، فهرست ثابت پایین استفاده می‌شود.
 const FALLBACK_FUNDS = [
   { id: '61ea4c20-f594-4ace-a589-2c0322cda0b3', name: 'اهرم' },
   { id: '753fe94f-04ca-4229-b1d6-5182ee62a95e', name: 'بیدار' },
@@ -73,7 +69,7 @@ const FALLBACK_FUNDS = [
 async function fetchLeveragedFunds(log = () => {}) {
   try {
     const query = `category_id=eq.${encodeURIComponent(config.LEVERAGED_CATEGORY_ID)}&select=id,name,slug&order=name.asc`;
-    const rows = await getJsonPaged('funds', query);
+    const rows = await getJsonPaged('funds', query, { maxPages: 0 });
     const funds = rows.filter(r => r && r.id && r.name).map(r => ({ id: r.id, name: String(r.name).trim() }));
     if (!funds.length) throw new Error('فهرست صندوق‌های اهرمی خالی برگشت');
     return { funds, source: 'api' };
@@ -83,17 +79,12 @@ async function fetchLeveragedFunds(log = () => {}) {
   }
 }
 
-// ---------- جدول طبقه‌بندی نمادها (برای حذف ابزارهای غیرسهامی) ----------
-// جدول unique_portfolio_symbols همهٔ نمادهای دیده‌شده در پرتفوی صندوق‌ها را با «صنعت» تمیز دارد؛
-// ETFها «صندوق سرمایه گذاری قابل معامله»، آپشن‌ها «اختیار…»، اوراق‌ها «اوراق…» و سهام عادی صنعت واقعی می‌گیرند
-// (هلدینگ‌ها و شرکت‌های سرمایه‌گذاری و سهام فرابورسی هم داخلش هستند).
 async function fetchSymbolIndustries(stateCache) {
-  // کش در state بین اجراها (TTL از config) — جدول حدود ۲۰۰۰ ردیف است
   const ttlMs = config.SYMBOLS_TTL_HOURS * 3600 * 1000;
   if (stateCache && stateCache.fetchedAt && (Date.now() - new Date(stateCache.fetchedAt).getTime()) < ttlMs && stateCache.map) {
     return { map: new Map(stateCache.map), cached: true };
   }
-  const rows = await getJsonPaged('unique_portfolio_symbols', 'select=symbol,industry', { pageSize: 1000, maxPages: 5 });
+  const rows = await getJsonPaged('unique_portfolio_symbols', 'select=symbol,industry', { pageSize: 1000, maxPages: 0 });
   const map = new Map();
   for (const r of rows) {
     if (!r || !r.symbol) continue;
@@ -103,12 +94,9 @@ async function fetchSymbolIndustries(stateCache) {
   return { map, cached: false };
 }
 
-// ---------- پرتفوی (ترکیب سهام) هر صندوق ----------
-// آخرین «گزارش ماهانهٔ عملکرد» صندوق از جدول fund_portfolio_holdings.
-// ردیف‌ها به ترتیب نزولی تاریخ می‌آیند؛ ما فقط ردیف‌های آخرین تاریخ گزارش را نگه می‌داریم.
 async function fetchFundHoldings(fundId, { timeoutMs, retries } = {}) {
   const query = `fund_id=eq.${encodeURIComponent(fundId)}&select=symbol,industry,weight_pct,current_value,report_date&order=report_date.desc`;
-  const rows = await getJsonPaged('fund_portfolio_holdings', query, { timeoutMs, retries, pageSize: 1000, maxPages: 3 });
+  const rows = await getJsonPaged('fund_portfolio_holdings', query, { timeoutMs, retries, pageSize: 1000, maxPages: 0 });
   if (!rows.length) return { reportDate: null, holdings: [] };
   const reportDate = rows[0].report_date;
   const holdings = rows

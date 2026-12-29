@@ -1,8 +1,5 @@
 'use strict';
 
-// ---------- اسکن اشتراک سهام صندوق‌های اهرمی ----------
-// جریان: فهرست صندوق‌ها → پرتفوی هر صندوق → جدول طبقه‌بندی نمادها → شمارش اشتراک → رتبه‌بندی
-
 const config = require('./config');
 const providers = require('./providers');
 const { buildOverlap, rankOverlap, summarizeReportDates } = require('./analyze');
@@ -38,12 +35,11 @@ function parseFundFilter() {
   );
 }
 
-// اجرای کامل یک اسکن؛ log تابع چاپگر است تا run.js و test.js بتوانند خودشان تزریق کنند
 async function runScan({ log = () => {}, stateData = null } = {}) {
   const started = Date.now();
   const errors = [];
 
-  // ۱) فهرست صندوق‌ها (بدون محدودیت تعداد صندوق‌ها مگر اینکه FUND_FILTER داده شده باشد)
+  // ۱) دریافت همهٔ صندوق‌ها
   const { funds, source: fundsSource } = await providers.fetchLeveragedFunds(log);
   const fundFilter = parseFundFilter();
   const selectedFunds = fundFilter.size ? funds.filter(f => fundFilter.has(f.name)) : funds;
@@ -65,7 +61,7 @@ async function runScan({ log = () => {}, stateData = null } = {}) {
     selectedFunds.map(f => f.name).join('، ')
   );
 
-  // ۲) جدول طبقه‌بندی نمادها (با کش بین اجراها) — برای حذف ETF/آپشن/اوراق/سپرده از شمارش
+  // ۲) جدول طبقه‌بندی نمادها
   let industries = null;
   try {
     const symbolsTable = await providers.fetchSymbolIndustries(stateData && stateData.symbolCache);
@@ -80,12 +76,12 @@ async function runScan({ log = () => {}, stateData = null } = {}) {
       log(`جدول طبقه‌بندی نمادها دریافت شد: ${industries.size} نماد`);
     }
   } catch (error) {
-    const msg = `دریافت جدول طبقه‌بندی نمادها ناموفق (${error.message}) — فیلتر جایگزین بر اساس طول/کلیدواژهٔ نماد استفاده می‌شود`;
+    const msg = `دریافت جدول طبقه‌بندی نمادها ناموفق (${error.message}) — فیلتر جایگزین استفاده می‌شود`;
     errors.push(msg);
     log(msg);
   }
 
-  // ۳) دریافت پرتفوی همهٔ صندوق‌های انتخاب‌شده با همزمانی کنترل‌شده
+  // ۳) دریافت پرتفوی همهٔ صندوق‌ها
   const results = await mapLimit(selectedFunds, config.FETCH_CONCURRENCY, async (fund) => {
     const holdingsData = await providers.fetchFundHoldings(fund.id);
     return { fund, ...holdingsData };
@@ -99,18 +95,19 @@ async function runScan({ log = () => {}, stateData = null } = {}) {
     const fundName = (r && r.fund && r.fund.name) || (r && r.item && r.item.name) || 'صندوق ناشناخته';
     if (r && r.error) {
       errors.push(`${fundName}: ${r.error.message}`);
+      log(`❌ ${fundName} — ${r.error.message}`);
       continue;
     }
 
     const holdings = Array.isArray(r.holdings) ? r.holdings : [];
     holdingsByFund.set(fundName, holdings);
-
     if (r.reportDate) reportDates.push(r.reportDate);
     fundSummary.push({
       name: fundName,
       reportDate: r.reportDate || '—',
       rows: holdings.length,
     });
+    log(`✅ ${fundName} — گزارش ${r.reportDate || '—'} — ${holdings.length} ردیف`);
   }
 
   if (!holdingsByFund.size) {
@@ -124,7 +121,7 @@ async function runScan({ log = () => {}, stateData = null } = {}) {
     };
   }
 
-  // ۴) محاسبهٔ اشتراک و رتبه‌بندی (اگر TOP_N <= 0 باشد، همهٔ مواردِ واجد شرایط برگردانده می‌شوند)
+  // ۴) شمارش اشتراک و انتخاب ۱۰ سهم برتر
   const overlapMap = buildOverlap(holdingsByFund, {
     industries,
     excludeSymbols: config.EXCLUDE_SYMBOLS,
@@ -136,6 +133,8 @@ async function runScan({ log = () => {}, stateData = null } = {}) {
   });
 
   const reportMonths = summarizeReportDates(reportDates);
+
+  log(`اشتراک‌ها: ${overlapMap.size} نماد مشترک | لیست برتر: ${topList.length} سهم`);
 
   return {
     ok: true,

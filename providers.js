@@ -1,124 +1,292 @@
 'use strict';
 
-// ---------- دریافت داده از سرویس fundbase (منبع گزارش‌های ماهانهٔ صندوق‌ها) ----------
-// سه منبع داده در همین سرویس استفاده می‌شود:
-//   1) funds                     → فهرست صندوق‌های دستهٔ «سهامی اهرمی»
-//   2) fund_portfolio_holdings   → سهام هر صندوق + وزن + تاریخ گزارش ماهانه
-//   3) unique_portfolio_symbols  → طبقه‌بندی نمادها (برای حذف ETF/آپشن/اوراق/سپرده)
+// ---------- لایهٔ داده ----------
+// CoinGecko برای «۱۰۰ ارز برتر از نظر مارکت‌کپ»
+// + زنجیرهٔ fallback بین صرافی‌ها: binance → bybit → okx → gate → kucoin
+// هر صرافی که تیکرهایش را بدهد، برای کندل‌ها هم همان استفاده می‌شود.
 
 const config = require('./config');
 
-const HEADERS = () => ({
-  apikey: config.FUNDBASE_API_KEY,
-  Authorization: `Bearer ${config.FUNDBASE_API_KEY}`,
-  Accept: 'application/json',
-});
+const INTERVAL_SEC = { '5m': 300, '15m': 900, '1h': 3600, '4h': 14400 };
+const PROVIDER_ORDER = ['binance', 'bybit', 'okx', 'gate', 'kucoin'];
+const TF = ['15m', '1h', '4h'];
+
+let memoryProvider = null; // صرافی موفقِ قبلی در همین نمونهٔ اجرا
+let memoryDeadProviders = []; // صرافی‌هایی که در همین اجرا خطا داده‌اند
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-async function getJson(url, { timeoutMs = config.HTTP_TIMEOUT_MS, retries = config.HTTP_RETRIES } = {}) {
-  let lastError = null;
-  for (let attempt = 1; attempt <= retries; attempt++) {
+async function jfetch(url, opts = {}, timeout = config.HTTP_TIMEOUT_MS) {
+  // تلاش مجدد روی 429/5xx با backoff — رانرهای گیت‌هاب گاهی محدودیت نرخ صرافی‌ها را می‌گیرند
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeout);
     try {
-      const res = await fetch(url, { headers: HEADERS(), signal: AbortSignal.timeout(timeoutMs) });
-      const text = await res.text();
-      let json = null;
-      try { json = JSON.parse(text); } catch { json = null; }
-      if (!res.ok) {
-        const detail = (json && (json.message || json.hint)) || text.slice(0, 120);
-        // 404/400 خطای منطقی است؛ تلاش مجدد فایده ندارد ولی برای خطاهای گذرا (5xx/429) بله
-        if (res.status === 400 || res.status === 404) {
-          throw new Error(`HTTP ${res.status} از ${new URL(url).pathname}: ${detail}`);
-        }
-        throw new Error(`HTTP ${res.status}: ${detail}`);
-      }
-      if (!Array.isArray(json)) throw new Error('پاسخ JSON آرایه نبود');
-      return json;
-    } catch (error) {
-      lastError = error;
-      if (attempt < retries) await sleep(700 * attempt);
+      const res = await fetch(url, {
+        ...opts,
+        signal: ctl.signal,
+        headers: { accept: 'application/json', ...(opts.headers || {}) },
+      });
+      if (res.ok) return await res.json();
+      lastErr = new Error(`HTTP ${res.status}`);
+      lastErr.status = res.status;
+      const ra = Number(res.headers.get('retry-after'));
+      if (Number.isFinite(ra) && ra > 0) lastErr.retryAfterMs = Math.min(ra * 1000, 5000);
+    } catch (e) {
+      lastErr = e;
+    } finally {
+      clearTimeout(timer);
     }
+    const retryable = lastErr && (lastErr.status === 429 || (lastErr.status >= 500 && lastErr.status < 600) || !lastErr.status);
+    if (!retryable || attempt === 3) throw lastErr;
+    await sleep(lastErr.retryAfterMs || 1200 * attempt);
   }
-  throw lastError || new Error('دریافت ناموفق');
+  throw lastErr;
 }
 
-// صفحه‌بندی کامل PostgREST (بیشینهٔ پیش‌فرض سرویس ممکن است ۱۰۰۰ ردیف باشد)
-async function getJsonPaged(table, query, { timeoutMs, retries, pageSize = 1000, maxPages = 10 } = {}) {
-  const out = [];
-  for (let page = 0; page < maxPages; page++) {
-    const offset = page * pageSize;
-    const url = `${config.FUNDBASE_URL}/${table}?${query}${query ? '&' : ''}limit=${pageSize}&offset=${offset}`;
-    const rows = await getJson(url, { timeoutMs, retries });
-    out.push(...rows);
-    if (rows.length < pageSize) break;
+// ---------- CoinGecko: ۱۰۰ ارز برتر مارکت‌کپ ----------
+async function getTopCoins() {
+  const headers = config.COINGECKO_API_KEY ? { 'x-cg-demo-api-key': config.COINGECKO_API_KEY } : {};
+  const url = `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=${config.TOP_N}&page=1&sparkline=false`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const data = await jfetch(url, { headers });
+      if (!Array.isArray(data) || !data.length) throw new Error('پاسخ خالی CoinGecko');
+      return data.map(x => ({
+        symbol: String(x.symbol || '').toUpperCase(),
+        id: String(x.id || ''),
+        name: x.name,
+        mcap: Number(x.market_cap),
+        price: Number(x.current_price),
+        chg24: Number(x.price_change_percentage_24h),
+        rank: x.market_cap_rank,
+      })).filter(c => c.symbol && !c.symbol.includes('-'));
+    } catch (e) {
+      if (attempt === 1) return null;
+      await sleep(900);
+    }
   }
+  return null;
+}
+
+// ---------- تیکرهای 24h هر صرافی → فرمت یکسان ----------
+// normalized: { pair, last, chg24(%), high24, low24, quoteVol }
+
+async function tickersBinance() {
+  const rows = await jfetch('https://api.binance.com/api/v3/ticker/24hr');
+  return rows.map(r => ({
+    pair: r.symbol,
+    last: +r.lastPrice,
+    chg24: +r.priceChangePercent,
+    high24: +r.highPrice,
+    low24: +r.lowPrice,
+    quoteVol: +r.quoteVolume,
+  }));
+}
+
+async function tickersBybit() {
+  const d = await jfetch('https://api.bybit.com/v5/market/tickers?category=spot');
+  const list = (d.result && d.result.list) || [];
+  return list.map(r => ({
+    pair: r.symbol,
+    last: +r.lastPrice,
+    chg24: (+r.price24hPcnt || 0) * 100,
+    high24: +r.highPrice24h,
+    low24: +r.lowPrice24h,
+    quoteVol: +r.turnover24h,
+  }));
+}
+
+async function tickersOkx() {
+  const d = await jfetch('https://www.okx.com/api/v5/market/tickers?instType=SPOT');
+  const list = d.data || [];
+  return list.map(r => {
+    const lastP = +r.last, openP = +r.open24h;
+    return {
+      pair: r.instId,
+      last: lastP,
+      chg24: openP > 0 ? ((lastP - openP) / openP) * 100 : 0,
+      high24: +r.high24h,
+      low24: +r.low24h,
+      quoteVol: +r.volCcy24h, // در OKX اسپات، حجم ارز مبلغ (quote)
+    };
+  });
+}
+
+async function tickersGate() {
+  const rows = await jfetch('https://api.gateio.ws/api/v4/spot/tickers');
+  return rows.map(r => ({
+    pair: r.currency_pair,
+    last: +r.last,
+    chg24: +(r.change_percentage || 0),
+    high24: +r.high_24h,
+    low24: +r.low_24h,
+    quoteVol: +r.quote_volume,
+  }));
+}
+
+async function tickersKucoin() {
+  const d = await jfetch('https://api.kucoin.com/api/v1/market/allTickers');
+  const list = (d.data && d.data.ticker) || [];
+  return list.map(r => ({
+    pair: r.symbol,
+    last: +r.last,
+    chg24: (+r.changeRate || 0) * 100,
+    high24: +r.high,
+    low24: +r.low,
+    quoteVol: +r.volValue,
+  }));
+}
+
+const TICKERS_FN = { binance: tickersBinance, bybit: tickersBybit, okx: tickersOkx, gate: tickersGate, kucoin: tickersKucoin };
+
+async function getTickers(preferred) {
+  memoryDeadProviders = [];
+  // ترتیب تلاش: صرافی ترجیحی (از اجرای قبلیِ موفق) → صرافیِ موفقِ همین نمونه → ترتیب پیش‌فرض
+  const order = config.PROVIDER !== 'auto'
+    ? [config.PROVIDER]
+    : (preferred && PROVIDER_ORDER.includes(preferred))
+      ? [preferred, ...PROVIDER_ORDER.filter(p => p !== preferred)]
+      : (memoryProvider && PROVIDER_ORDER.includes(memoryProvider))
+        ? [memoryProvider, ...PROVIDER_ORDER.filter(p => p !== memoryProvider)]
+        : PROVIDER_ORDER;
+  const errors = [];
+  for (const p of order) {
+    try {
+      const rows = await TICKERS_FN[p]();
+      const norm = (rows || []).filter(r => Number.isFinite(r.last) && r.last > 0 && Number.isFinite(r.quoteVol));
+      if (norm.length < 30) throw new Error(`دیتای ناکافی (${norm.length} جفت‌ارز)`);
+      memoryProvider = p;
+      return { provider: p, tickers: norm, errors };
+    } catch (e) {
+      memoryDeadProviders.push(p);
+      errors.push(`${p}: ${e.message}`);
+    }
+  }
+  throw new Error('هیچ صرافی‌ای در دسترس نبود ← ' + errors.join(' | '));
+}
+
+// ---------- کندل‌ها ----------
+// pairFormat هر صرافی + نگاشت اسم اینتروال
+const PAIR_FN = {
+  binance: (b, q) => `${b}${q}`,
+  bybit: (b, q) => `${b}${q}`,
+  okx: (b, q) => `${b}-${q}`,
+  gate: (b, q) => `${b}_${q}`,
+  kucoin: (b, q) => `${b}-${q}`,
+};
+const IV_MAP = {
+  binance: { '5m': '5m', '15m': '15m', '1h': '1h', '4h': '4h' },
+  bybit: { '5m': '5', '15m': '15', '1h': '60', '4h': '240' },
+  okx: { '5m': '5m', '15m': '15m', '1h': '1H', '4h': '4H' },
+  gate: { '5m': '5m', '15m': '15m', '1h': '1h', '4h': '4h' },
+  kucoin: { '5m': '5min', '15m': '15min', '1h': '1hour', '4h': '4hour' },
+};
+
+function cleanRows(rows) {
+  const unique = new Map();
+  for (const raw of Array.isArray(rows) ? rows : []) {
+    const row = { t: Math.round(raw.t), o: raw.o, h: raw.h, l: raw.l, c: raw.c, v: raw.v };
+    if (![row.t, row.o, row.h, row.l, row.c, row.v].every(Number.isFinite)) continue;
+    if (!(row.o > 0 && row.h >= row.l && row.h > 0 && row.l > 0 && row.c > 0 && row.v >= 0)) continue;
+    unique.set(row.t, row);
+  }
+  return [...unique.values()].sort((a, b) => a.t - b.t);
+}
+
+async function klinesBinance(pair, iv, limit) {
+  const rows = await jfetch(`https://api.binance.com/api/v3/klines?symbol=${pair}&interval=${iv}&limit=${limit}`);
+  return cleanRows(rows.map(r => ({ t: +r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[5] })));
+}
+
+async function klinesBybit(pair, iv, limit) {
+  const d = await jfetch(`https://api.bybit.com/v5/market/kline?category=spot&symbol=${pair}&interval=${iv}&limit=${limit}`);
+  const rows = (d.result && d.result.list) || [];
+  return cleanRows(rows.map(r => ({ t: +r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[5] })));
+}
+
+async function klinesOkx(pair, iv, limit) {
+  const d = await jfetch(`https://www.okx.com/api/v5/market/candles?instId=${pair}&bar=${iv}&limit=${Math.min(limit, 300)}`);
+  const rows = d.data || [];
+  return cleanRows(rows.map(r => ({ t: +r[0], o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[5] })));
+}
+
+async function klinesGate(pair, iv, limit) {
+  const rows = await jfetch(`https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=${pair}&interval=${iv}&limit=${limit}`);
+  // ترتیب فیلدهای Gate: [ts, quoteVol, close, high, low, open, baseVol, final]
+  return cleanRows(rows.map(r => ({ t: +r[0] * 1000, o: +r[5], h: +r[3], l: +r[4], c: +r[2], v: +r[6] })));
+}
+
+async function klinesKucoin(pair, iv, limit, tf) {
+  const end = Math.floor(Date.now() / 1000);
+  const start = end - INTERVAL_SEC[tf] * limit;
+  const d = await jfetch(`https://api.kucoin.com/api/v1/market/candles?type=${iv}&symbol=${pair}&startAt=${start}&endAt=${end}`);
+  const rows = d.data || [];
+  // ترتیب فیلدهای KuCoin: [ts, open, close, high, low, baseVol, quoteVol] (نزولی)
+  return cleanRows(rows.slice(0, limit).map(r => ({ t: +r[0] * 1000, o: +r[1], h: +r[3], l: +r[4], c: +r[2], v: +r[5] }))); 
+}
+
+const KLINES_FN = { binance: klinesBinance, bybit: klinesBybit, okx: klinesOkx, gate: klinesGate, kucoin: klinesKucoin };
+
+// حذف کندلِ هنوز بسته‌نشده
+function dropUnclosed(candles, tf) {
+  const out = [...candles];
+  const intervalMs = INTERVAL_SEC[tf] * 1000;
+  const now = Date.now();
+  while (out.length && out[out.length - 1].t + intervalMs > now + 5000) out.pop();
   return out;
 }
 
-// ---------- فهرست صندوق‌های اهرمی ----------
-// از جدول funds بر اساس دستهٔ «در سهام-سهامی اهرمی»؛ اگر سرویس جواب نداد، فهرست ثابت پایین استفاده می‌شود.
-const FALLBACK_FUNDS = [
-  { id: '61ea4c20-f594-4ace-a589-2c0322cda0b3', name: 'اهرم' },
-  { id: '753fe94f-04ca-4229-b1d6-5182ee62a95e', name: 'بیدار' },
-  { id: '67f19c4f-cb25-4afd-ad7a-d62d233055c5', name: 'پیشران' },
-  { id: '4c0ffe51-7ef7-44dc-917b-c1d0d374a856', name: 'توان' },
-  { id: '7c1e5cb2-9340-42cc-85ab-2da8f47d9dbc', name: 'جهش' },
-  { id: '23d7f9e6-bafd-46de-989f-8697b7321deb', name: 'دوایکس' },
-  { id: '9456988f-2f9b-4243-ac5c-9cc0514c618f', name: 'شتاب' },
-  { id: '62956af4-a9fc-4bc6-b95c-0cd16adc6050', name: 'موج' },
-  { id: '8763928c-b766-4284-83ea-13fe31af2bea', name: 'نارنج اهرم' },
-];
-
-async function fetchLeveragedFunds(log = () => {}) {
+async function getKlines(provider, base, quote, tf, limit) {
+  const pair = PAIR_FN[provider](base, quote);
+  const iv = IV_MAP[provider][tf];
+  if (!iv) throw new Error(`تایم‌فریم پشتیبانی نمی‌شود: ${tf}`);
+  let candles;
   try {
-    const query = `category_id=eq.${encodeURIComponent(config.LEVERAGED_CATEGORY_ID)}&select=id,name,slug&order=name.asc`;
-    const rows = await getJsonPaged('funds', query);
-    const funds = rows.filter(r => r && r.id && r.name).map(r => ({ id: r.id, name: String(r.name).trim() }));
-    if (!funds.length) throw new Error('فهرست صندوق‌های اهرمی خالی برگشت');
-    return { funds, source: 'api' };
-  } catch (error) {
-    log(`دریافت فهرست صندوق‌ها از API ناموفق بود (${error.message}) — فهرست ثابت ۹ صندوق اهرمی استفاده می‌شود`);
-    return { funds: FALLBACK_FUNDS.slice(), source: 'fallback' };
+    candles = await KLINES_FN[provider](pair, iv, limit, tf);
+  } catch (e) {
+    throw new Error(`klines ${pair}@${tf} ناموفق: ${e.message}`);
+  }
+  if (!candles || candles.length < 30) throw new Error(`کندل کافی نیست (${candles ? candles.length : 0})`);
+  const closed = dropUnclosed(candles, tf);
+  if (closed.length < 30) throw new Error(`کندل بسته‌شدهٔ کافی نیست (${closed.length})`);
+  return closed;
+}
+
+// ---------- اجرای موازی با محدودیت همروندی ----------
+async function mapLimit(items, limit, worker) {
+  const results = new Array(items.length);
+  let idx = 0;
+  async function run() {
+    while (idx < items.length) {
+      const my = idx++;
+      try {
+        results[my] = { ok: true, value: await worker(items[my], my) };
+      } catch (e) {
+        results[my] = { ok: false, error: e };
+      }
+    }
+  }
+  const runners = Array.from({ length: Math.min(limit, items.length) }, run);
+  await Promise.all(runners);
+  return results;
+}
+
+// ---------- شاخص ترس و طمع ----------
+async function getFearGreed() {
+  try {
+    const d = await jfetch('https://api.alternative.me/fng/?limit=1');
+    const item = d.data && d.data[0];
+    if (!item) return null;
+    return { value: +item.value, label: item.value_classification };
+  } catch (e) {
+    return null;
   }
 }
 
-// ---------- جدول طبقه‌بندی نمادها (برای حذف ابزارهای غیرسهامی) ----------
-// جدول unique_portfolio_symbols همهٔ نمادهای دیده‌شده در پرتفوی صندوق‌ها را با «صنعت» تمیز دارد؛
-// ETFها «صندوق سرمایه گذاری قابل معامله»، آپشن‌ها «اختیار…»، اوراق‌ها «اوراق…» و سهام عادی صنعت واقعی می‌گیرند
-// (هلدینگ‌ها و شرکت‌های سرمایه‌گذاری و سهام فرابورسی هم داخلش هستند).
-async function fetchSymbolIndustries(stateCache) {
-  // کش در state بین اجراها (TTL از config) — جدول حدود ۲۰۰۰ ردیف است
-  const ttlMs = config.SYMBOLS_TTL_HOURS * 3600 * 1000;
-  if (stateCache && stateCache.fetchedAt && (Date.now() - new Date(stateCache.fetchedAt).getTime()) < ttlMs && stateCache.map) {
-    return { map: new Map(stateCache.map), cached: true };
-  }
-  const rows = await getJsonPaged('unique_portfolio_symbols', 'select=symbol,industry', { pageSize: 1000, maxPages: 5 });
-  const map = new Map();
-  for (const r of rows) {
-    if (!r || !r.symbol) continue;
-    map.set(String(r.symbol).trim(), String(r.industry || '').trim());
-  }
-  if (!map.size) throw new Error('جدول طبقه‌بندی نمادها خالی برگشت');
-  return { map, cached: false };
-}
-
-// ---------- پرتفوی (ترکیب سهام) هر صندوق ----------
-// آخرین «گزارش ماهانهٔ عملکرد» صندوق از جدول fund_portfolio_holdings.
-// ردیف‌ها به ترتیب نزولی تاریخ می‌آیند؛ ما فقط ردیف‌های آخرین تاریخ گزارش را نگه می‌داریم.
-async function fetchFundHoldings(fundId, { timeoutMs, retries } = {}) {
-  const query = `fund_id=eq.${encodeURIComponent(fundId)}&select=symbol,industry,weight_pct,current_value,report_date&order=report_date.desc`;
-  const rows = await getJsonPaged('fund_portfolio_holdings', query, { timeoutMs, retries, pageSize: 1000, maxPages: 3 });
-  if (!rows.length) return { reportDate: null, holdings: [] };
-  const reportDate = rows[0].report_date;
-  const holdings = rows
-    .filter(r => r.report_date === reportDate && r.symbol && String(r.symbol).trim())
-    .map(r => ({
-      symbol: String(r.symbol).trim(),
-      weightPct: Number(r.weight_pct) || 0,
-      currentValue: Number(r.current_value) || 0,
-      industry: r.industry || '',
-    }));
-  return { reportDate, holdings };
-}
-
-module.exports = { getJson, getJsonPaged, fetchLeveragedFunds, fetchSymbolIndustries, fetchFundHoldings, FALLBACK_FUNDS };
+module.exports = {
+  PROVIDER_ORDER, TF, INTERVAL_SEC,
+  getTopCoins, getTickers, getKlines, mapLimit, getFearGreed,
+  jfetch, sleep, cleanRows,
+};

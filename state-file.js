@@ -1,8 +1,5 @@
 'use strict';
 
-// ---------- ذخیرهٔ وضعیت بین اجراها (ارسال تکراری نشود) ----------
-// روی GitHub Actions با actions/cache بین اجراها بازیابی می‌شود (.state/state.json)
-
 const fs = require('fs');
 const path = require('path');
 
@@ -10,22 +7,45 @@ const DIR = path.join(__dirname, '.state');
 const FILE = path.join(DIR, 'state.json');
 let data = null;
 
+function normalizeStats(value) {
+  if (value && (value.schema === 2 || value.schema === 3) && value.symbols && value.setups && value.regimes && value.setupRegimes) {
+    value.schema = 3;
+    value.global = value.global || { hit: 0, miss: 0, ambiguous: 0, timeout: 0 };
+    value.symbolSetupRegimes = value.symbolSetupRegimes || {};
+    value.symbolSetups = value.symbolSetups || {};
+    value.symbolRegimes = value.symbolRegimes || {};
+    value.legacySymbols = value.legacySymbols || {};
+    return value;
+  }
+  const migrated = { schema: 3, global: { hit: 0, miss: 0, ambiguous: 0, timeout: 0 }, symbols: {}, setups: {}, regimes: {}, setupRegimes: {}, symbolSetups: {}, symbolRegimes: {}, symbolSetupRegimes: {}, legacySymbols: {} };
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const [symbol, old] of Object.entries(value)) {
+      if (symbol === 'schema' || !old || typeof old !== 'object' || !Number.isFinite(old.hit) || !Number.isFinite(old.miss)) continue;
+      migrated.legacySymbols[symbol] = { hit: Math.max(0, old.hit), miss: Math.max(0, old.miss) };
+    }
+  }
+  return migrated;
+}
+
 function load() {
   try {
     const parsed = JSON.parse(fs.readFileSync(FILE, 'utf8'));
     data = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
+  } catch (error) {
     data = {};
   }
-  data.schema = 1;
-  data.lastSignature = typeof data.lastSignature === 'string' ? data.lastSignature : null;
-  data.lastSentAt = Number(data.lastSentAt) || 0;
-  data.lastHeartbeatAt = Number(data.lastHeartbeatAt) || 0;
-  data.metadataCache = data.metadataCache && typeof data.metadataCache === 'object' ? data.metadataCache : null;
+  data.predictions = Array.isArray(data.predictions) ? data.predictions : [];
+  data.predictionHistory = Array.isArray(data.predictionHistory) ? data.predictionHistory : [];
+  data.predStats = normalizeStats(data.predStats);
+  data.lastSignals = data.lastSignals && typeof data.lastSignals === 'object' && !Array.isArray(data.lastSignals) ? data.lastSignals : {};
+  const now = Date.now();
+  for (const key of Object.keys(data)) {
+    if (typeof data[key] === 'number' && data[key] <= now) delete data[key];
+  }
   return data;
 }
 
-function get() {
+function ensure() {
   if (!data) load();
   return data;
 }
@@ -33,12 +53,71 @@ function get() {
 function save() {
   if (!data) return;
   fs.mkdirSync(DIR, { recursive: true });
-  fs.writeFileSync(FILE, JSON.stringify(data, null, 1));
+  const temporary = `${FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(data));
+  fs.renameSync(temporary, FILE);
 }
 
-function clear() {
-  data = {};
-  save();
+async function acquire(key, ttlSec) {
+  const current = ensure();
+  const now = Date.now();
+  if (current[key] > now) return false;
+  current[key] = now + ttlSec * 1000;
+  return true;
 }
 
-module.exports = { load, get, save, clear };
+function backend() {
+  return 'github-actions-cache (.state/state.json)';
+}
+
+function getPredictions() {
+  return ensure().predictions;
+}
+
+function setPredictions(items) {
+  ensure().predictions = Array.isArray(items) ? items : [];
+}
+
+function getPredictionHistory() {
+  return ensure().predictionHistory;
+}
+
+function appendPredictionHistory(items, maxItems = 2000) {
+  const current = ensure();
+  current.predictionHistory.push(...(Array.isArray(items) ? items : []));
+  if (current.predictionHistory.length > maxItems) current.predictionHistory = current.predictionHistory.slice(-maxItems);
+}
+
+function getPredStats() {
+  const current = ensure();
+  current.predStats = normalizeStats(current.predStats);
+  return current.predStats;
+}
+
+function setPredStats(stats) {
+  ensure().predStats = normalizeStats(stats);
+}
+
+function getLastSignals() {
+  return ensure().lastSignals;
+}
+
+function setLastSignals(items) {
+  ensure().lastSignals = items && typeof items === 'object' ? items : {};
+}
+
+module.exports = {
+  load,
+  save,
+  acquire,
+  backend,
+  getPredictions,
+  setPredictions,
+  getPredictionHistory,
+  appendPredictionHistory,
+  getPredStats,
+  setPredStats,
+  getLastSignals,
+  setLastSignals,
+  normalizeStats,
+};

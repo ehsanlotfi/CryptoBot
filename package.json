@@ -1,9 +1,10 @@
 {
-  "name": "cryptobot-market-scanner",
-  "version": "4.3.0",
+  "name": "tse-fund-overlap-bot",
+  "version": "1.0.0",
   "private": true,
+  "description": "بات اشتراک سهام صندوق‌های اهرمی بورس تهران — بررسی پرتفوی صندوق‌های اهرمی و ارسال ۱۰ سهم مشترک برتر به تلگرام",
   "engines": {
-    "node": ">=22"
+    "node": ">=20"
   },
   "scripts": {
     "test": "node test.js",

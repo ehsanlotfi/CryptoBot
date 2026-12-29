@@ -1,367 +1,177 @@
 'use strict';
 
+// ---------- تست‌های آفلاین منطق بات (بدون شبکه) ----------
+
 const assert = require('assert');
-const I = require('./indicators');
-const strategy = require('./strategy');
-const telegram = require('./telegram');
-const providers = require('./providers');
-const { evaluatePredictions, selectPredictions, winrateFromStats, winrateData, updatePredStats, countBucket } = require('./scan');
-const stateFile = require('./state-file');
+const config = require('./config');
+const { filterStockRows, buildOverlap, rankOverlap, parseReportDate, summarizeReportDates, isNonStockInstrument } = require('./analyze');
+const { overlapLine, parseChatIds } = require('./telegram');
 
-function approx(actual, expected, tolerance = 1e-6) {
-  return Math.abs(actual - expected) <= tolerance;
+const passed = [];
+function test(name, fn) {
+  fn();
+  passed.push(name);
 }
 
-function makeCandle(time, open, high, low, close, volume = 100) {
-  return { t: time, o: open, h: high, l: low, c: close, v: volume };
-}
-
-function makeTrend(length, direction = 1) {
-  return Array.from({ length }, (_, index) => {
-    const close = 100 + direction * index * 0.5;
-    return makeCandle(index * 900000, close - direction * 0.1, close + 0.5, close - 0.5, close, 100 + index);
-  });
-}
-
-{
-  const values = Array.from({ length: 30 }, (_, index) => index + 1);
-  const result = I.sma(values, 5);
-  assert.strictEqual(result[3], null);
-  assert.ok(approx(result[4], 3));
-  assert.ok(approx(result[29], 28));
-}
-
-{
-  const result = I.ema(Array(50).fill(100), 10);
-  assert.ok(approx(result[9], 100));
-  assert.ok(approx(result[49], 100));
-}
-
-{
-  const rising = Array.from({ length: 40 }, (_, index) => 100 + index);
-  const falling = Array.from({ length: 40 }, (_, index) => 100 - index);
-  assert.ok(approx(I.lastNonNull(I.rsi(rising, 14)), 100));
-  assert.ok(approx(I.lastNonNull(I.rsi(falling, 14)), 0));
-}
-
-{
-  const candles = Array.from({ length: 30 }, () => makeCandle(0, 100, 110, 90, 105, 10));
-  assert.ok(approx(I.atr(candles, 14), 20));
-}
-
-{
-  const rising = makeTrend(100, 1);
-  const falling = makeTrend(100, -1);
-  assert.ok(I.adx(rising, 14).adx > 25);
-  assert.ok(I.adx(falling, 14).adx > 25);
-}
-
-{
-  const candles = Array.from({ length: 40 }, (_, index) => makeCandle(index, 100, 106, 94, 102 + Math.sin(index) * 5, 10));
-  const values = I.stoch(candles);
-  for (const value of values.k) if (value !== null) assert.ok(value >= 0 && value <= 100);
-}
-
-{
-  const divergenceData = [
-    makeCandle(0, 10, 10.2, 9.8, 10),
-    makeCandle(1, 10, 10.5, 9.5, 9.7),
-    makeCandle(2, 9.7, 10.6, 9.6, 10.5),
-  ];
-  const info = I.candleInfo(divergenceData);
-  assert.ok(info.patterns.includes('bullish_engulfing'));
-  assert.ok(info.closePos > 0.5);
-}
-
-{
-  const short = makeTrend(100, 1);
-  assert.strictEqual(strategy.marketRegime(short, short).regime, 'unknown');
-  const up1h = makeTrend(250, 1);
-  const up4h = makeTrend(100, 1);
-  const down1h = makeTrend(250, -1);
-  const down4h = makeTrend(100, -1);
-  assert.strictEqual(strategy.marketRegime(up1h, up4h).regime, 'on');
-  assert.strictEqual(strategy.marketRegime(down1h, down4h).regime, 'off');
-}
-
-{
-  const candles = Array.from({ length: 210 }, (_, index) => makeCandle(index * 900000, 100, 100.5, 99.5, 100.1, 100));
-  candles[175].h = 105;
-  const levels = strategy.buildLevels15m({ '15m': candles }, 100.1);
-  assert.ok(levels);
-  assert.strictEqual(levels.entry, levels.entryHigh);
-  assert.ok(levels.sl < levels.entryLow);
-  assert.ok(levels.target > levels.entryHigh);
-  assert.ok(levels.rr >= 1.8);
-  assert.strictEqual(strategy.buildLevels15m({ '15m': candles }, 103), null);
-  const nearResistance = Array.from({ length: 210 }, (_, index) => makeCandle(index * 900000, 100, 100.5, 99.5, 100.1, 100));
-  nearResistance[175].h = 100.8;
-  const pullbackLevels = strategy.buildLevels15m({ '15m': nearResistance }, 100.1);
-  assert.ok(pullbackLevels);
-  assert.ok(pullbackLevels.entryHigh < 100.1);
-  assert.ok(pullbackLevels.sl < pullbackLevels.entryLow);
-  assert.ok(pullbackLevels.target > pullbackLevels.entryHigh);
-  assert.ok(pullbackLevels.rr >= strategy.S15.minRR);
-}
-
-{
-  const start = Date.UTC(2026, 0, 1);
-  const prediction = {
-    symbol: 'AAA',
-    setup: 'PULLBACK',
-    regime: 'on',
-    entry: 100,
-    entryLow: 99,
-    entryHigh: 100,
-    target: 102,
-    sl: 98,
-    status: 'pending',
-    createdAt: start - 900000,
-    expiresAt: start + 3600000,
-  };
-  const candles = [
-    makeCandle(start, 100.5, 101, 99.5, 100.5),
-    makeCandle(start + 900000, 100.5, 103, 99.5, 102.5),
-  ];
-  const result = evaluatePredictions([prediction], () => candles, start + 1800000, 3600000);
-  assert.strictEqual(result.evaluated[0].status, 'hit');
-  assert.strictEqual(result.statUpdates.length, 1);
-}
-
-{
-  const start = Date.UTC(2026, 1, 1);
-  const prediction = {
-    symbol: 'BBB', entry: 100, entryLow: 99, entryHigh: 100, target: 102, sl: 98,
-    status: 'pending', createdAt: start - 900000, expiresAt: start + 3600000,
-  };
-  const candles = [makeCandle(start, 100, 102, 97, 98.5)];
-  const result = evaluatePredictions([prediction], () => candles, start + 900000, 3600000);
-  assert.strictEqual(result.evaluated[0].status, 'ambiguous');
-  assert.strictEqual(result.statUpdates[0].status, 'ambiguous');
-}
-
-{
-  const start = Date.UTC(2026, 2, 1);
-  const prediction = {
-    symbol: 'CCC', entry: 100, entryLow: 99, entryHigh: 100, target: 102, sl: 98,
-    status: 'pending', entered: true, enteredAt: start - 900000,
-    createdAt: start - 1800000, expiresAt: start + 3600000,
-  };
-  const candles = [makeCandle(start, 100, 103, 97, 101)];
-  const result = evaluatePredictions([prediction], () => candles, start + 900000, 3600000);
-  assert.strictEqual(result.evaluated[0].status, 'ambiguous');
-}
-
-{
-  const start = Date.UTC(2026, 3, 1);
-  const unfilled = {
-    symbol: 'DDD', entry: 100, entryLow: 99, entryHigh: 100, target: 102, sl: 98,
-    status: 'pending', createdAt: start - 900000, expiresAt: start,
-  };
-  const result = evaluatePredictions([unfilled], () => [], start + 1, 3600000);
-  assert.strictEqual(result.evaluated[0].status, 'expired');
-  assert.strictEqual(result.statUpdates.length, 0);
-}
-
-{
-  const start = Date.UTC(2026, 4, 1);
-  const active = {
-    symbol: 'EEE', entry: 100, entryLow: 99, entryHigh: 100, target: 102, sl: 98,
-    status: 'pending', entered: true, createdAt: start - 3600000, expiresAt: start,
-  };
-  const result = evaluatePredictions([active], () => [], start + 1, 3600000, () => 101);
-  assert.strictEqual(result.evaluated[0].status, 'timeout');
-  assert.ok(approx(result.evaluated[0].netReturnPct, 0.7));
-  assert.strictEqual(result.statUpdates.length, 0);
-}
-
-{
-  const start = Date.UTC(2026, 8, 1);
-  const active = {
-    symbol: 'NO_PRICE', entry: 100, entryLow: 99, entryHigh: 100, target: 102, sl: 98,
-    status: 'pending', entered: true, createdAt: start - 3600000, expiresAt: start,
-  };
-  const result = evaluatePredictions([active], () => [], start + 1, 3600000, () => null);
-  assert.strictEqual(result.evaluated[0].status, 'unresolved');
-  assert.strictEqual(result.statUpdates.length, 0);
-}
-
-{
-  const start = Date.UTC(2026, 5, 1);
-  const prediction = {
-    symbol: 'FFF', entry: 100, entryLow: 99, entryHigh: 100, target: 102, sl: 98,
-    status: 'pending', createdAt: start + 60000, expiresAt: start + 3600000,
-  };
-  const candleBeforeCreation = [makeCandle(start, 100, 103, 97, 101)];
-  const result = evaluatePredictions([prediction], () => candleBeforeCreation, start + 900000, 3600000);
-  assert.strictEqual(result.evaluated.length, 0);
-  assert.strictEqual(result.stillPending.length, 1);
-}
-
-{
-  let stats = {};
-  for (let index = 0; index < 7; index++) updatePredStats(stats, { symbol: 'GGG', setup: 'PULLBACK', regime: 'on' }, 'hit');
-  assert.strictEqual(winrateFromStats(stats, 'GGG', 'PULLBACK', 'on'), null);
-  updatePredStats(stats, { symbol: 'GGG', setup: 'PULLBACK', regime: 'on' }, 'miss');
-  assert.ok(approx(winrateFromStats(stats, 'GGG', 'PULLBACK', 'on'), 68.75));
-  assert.strictEqual(stats.global.hit, 7);
-  assert.strictEqual(stats.global.miss, 1);
-  assert.strictEqual(winrateData(stats, 'GGG', 'PULLBACK', 'on').sampleCount, 8);
-  assert.strictEqual(winrateData(stats, 'GGG', 'PULLBACK', 'on').scope, 'نماد، ستاپ و رژیم');
-  updatePredStats(stats, { symbol: 'GGG', setup: 'PULLBACK', regime: 'on', netReturnPct: 0.4 }, 'timeout');
-  assert.strictEqual(stats.global.timeout, 1);
-  assert.strictEqual(stats.global.hit, 8);
-  assert.strictEqual(countBucket(stats.global), 9);
-  const negativeTimeout = { symbol: 'GGG', setup: 'PULLBACK', regime: 'on', netReturnPct: -0.5 };
-  updatePredStats(stats, negativeTimeout, 'timeout');
-  assert.strictEqual(stats.global.miss, 2);
-}
-
-{
-  const base = {
-    symbol: 'AAA',
-    score: 80,
-    setup: 'PULLBACK',
-    stats: { multiTfAligned: true, relativeStrength24: 2, rsi1: 58 },
-    levels: { entry: 100, entryLow: 99, entryHigh: 100, target: 104, sl: 98, rr: 2, targetPct: 4, slPct: -2 },
-  };
-  assert.strictEqual(selectPredictions([base], [], 64, 4, {}, Date.now(), 43200000, [], 'on').length, 1);
-  const mixed = { ...base, setup: 'MIXED', score: 80 };
-  assert.strictEqual(selectPredictions([mixed], [], 64, 4, {}, Date.now(), 43200000, [], 'on')[0].setup, 'CONFLUENCE');
-  assert.strictEqual(selectPredictions([{ ...base, score: 78 }], [], 64, 4, {}, Date.now(), 43200000, [], 'neutral').length, 1);
-  assert.strictEqual(selectPredictions([{ ...base, symbol: 'ALT', stats: { multiTfAligned: true, relativeStrength24: 2, rsi1: 58 } }], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 1);
-  assert.strictEqual(selectPredictions([{ ...base, symbol: 'BTC', score: 90, stats: { multiTfAligned: true, relativeStrength24: 0, rsi1: 58 } }], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 1);
-  assert.strictEqual(selectPredictions([base], [], 64, 4, {}, Date.now(), 43200000, [], 'unknown').length, 1);
-  const fallback = { ...base, symbol: 'FALLBACK', score: 59, setup: 'PULLBACK', levels: { ...base.levels, rr: 1.45 } };
-  assert.strictEqual(selectPredictions([fallback], [], 64, 4, {}, Date.now(), 43200000, [], 'on').length, 1);
-  const fallbackTwo = { ...fallback, symbol: 'FALLBACK_TWO', score: 58 };
-  assert.strictEqual(selectPredictions([base, fallback, fallbackTwo], [], 64, 4, {}, Date.now(), 43200000, [], 'on').length, 3);
-  const riskOff = { ...base, symbol: 'RELATIVE', score: 80, stats: { multiTfAligned: true, relativeStrength24: 4, rsi1: 58 } };
-  assert.strictEqual(selectPredictions([riskOff], [], 64, 4, {}, Date.now(), 43200000, [], 'off').length, 1);
-  assert.strictEqual(selectPredictions([{ ...riskOff, symbol: 'RELATIVE_TWO', score: 63, stats: { multiTfAligned: true, relativeStrength24: 3, rsi1: 58 } }], [], 58, 4, {}, Date.now(), 43200000, [], 'off').length, 1);
-}
-
-{
-  const text = telegram.buildCycleMessage({
-    previous: [
-      { symbol: 'BTC', status: 'hit', createdAt: 300 },
-      { symbol: 'HINT', status: 'pending', createdAt: 200 },
-      { symbol: 'SOL', status: 'miss', createdAt: 100 },
-      { symbol: 'OLD', status: 'expired', createdAt: 50 },
-    ],
-    predictions: [{ symbol: 'XRP', score: 72, backtest: 72, entryLow: 1.2221, entryHigh: 1.2345, target: 12.2221, sl: 1.101 }],
-  });
-  assert.strictEqual(text, 'BTC | Hit\nHINT | Pending\nSOL | Miss\n\nXRP | 72% | 1.2221-1.2345 | 12.2221 | 1.101');
-  assert.strictEqual(telegram.buildCycleMessage({ previous: [], predictions: [] }), '');
-
-  const threeCurrent = telegram.buildCycleMessage({
-    previous: [
-      { symbol: 'BTC', status: 'hit', createdAt: 300 },
-      { symbol: 'HINT', status: 'pending', createdAt: 200 },
-      { symbol: 'SOL', status: 'miss', createdAt: 100 },
-    ],
-    predictions: [
-      { symbol: 'XRP', backtest: 72, entryLow: 1.2221, entryHigh: 1.2345, target: 12.2221, sl: 1.101 },
-      { symbol: 'HITE', backtest: 68, entryLow: 1.2221, entryHigh: 1.2345, target: 12.2221, sl: 1.101 },
-      { symbol: 'VVV', backtest: 65, entryLow: 1.2221, entryHigh: 1.2345, target: 12.2221, sl: 1.101 },
-    ],
-  });
-  assert.strictEqual(threeCurrent, 'BTC | Hit\nHINT | Pending\nSOL | Miss\n\nXRP | 72% | 1.2221-1.2345 | 12.2221 | 1.101\nHITE | 68% | 1.2221-1.2345 | 12.2221 | 1.101\nVVV | 65% | 1.2221-1.2345 | 12.2221 | 1.101');
-}
-
-
-{
-  const migrated = stateFile.normalizeStats({ BTC: { hit: 12, miss: 9 }, ETH: { hit: 4, miss: 7 } });
-  assert.strictEqual(migrated.schema, 3);
-  assert.strictEqual(migrated.symbols.BTC, undefined);
-  assert.deepStrictEqual(migrated.legacySymbols.BTC, { hit: 12, miss: 9 });
-  assert.strictEqual(migrated.global.hit, 0);
-  assert.strictEqual(migrated.global.miss, 0);
-}
-
-{
-  const candidates = [0, 1, 2, 3].map(index => ({
-    symbol: `FRESH${index}`,
-    score: 53 + index,
-    setup: 'PULLBACK',
-    stats: { multiTfAligned: false, relativeStrength24: 0.5, rsi1: 56, distFromEma20Atr: 0.5 },
-    levels: { entry: 100, entryLow: 99, entryHigh: 100, target: 103, sl: 98, rr: 1.5, atr15: 1 },
-  }));
-  const selected = selectPredictions(candidates, [], 58, 4, {}, Date.now(), 8 * 3600000, [], 'neutral');
-  assert.ok(selected.length >= 3);
-  assert.ok(selected.every(item => item.entryExpiresAt > item.createdAt));
-}
-
-{
-  const now = Date.now();
-  const oldPending = {
-    symbol: 'STALE', entry: 100, entryLow: 99, entryHigh: 100, target: 104, sl: 97,
-    atr15: 1, status: 'pending', entered: false, createdAt: now - 4 * 3600000,
-    entryExpiresAt: now - 3600000, expiresAt: now + 4 * 3600000,
-  };
-  const result = evaluatePredictions([oldPending], () => [], now, 8 * 3600000, () => 101);
-  assert.strictEqual(result.evaluated[0].status, 'expired');
-  assert.strictEqual(result.stillPending.length, 0);
-}
-
-
-{
-  const candidates = Array.from({ length: 8 }, (_, index) => ({
-    symbol: `MIN${index}`,
-    score: 50 + index,
-    setup: 'PULLBACK',
-    stats: { multiTfAligned: true, relativeStrength24: 1 + index * 0.1, rsi1: 54 + index, distFromEma20Atr: 0.4, volRatio: 1.1, adx1: 22 },
-    levels: { entry: 100, entryLow: 99.5, entryHigh: 100, target: 103, sl: 98, rr: 1.5, atr15: 1 },
-  }));
-  for (const regime of ['on', 'neutral', 'off', 'unknown']) {
-    const selected = selectPredictions(candidates, [], 52, 5, {}, Date.now(), 6 * 3600000, [], regime, 3600000);
-    assert.strictEqual(selected.length, 5);
-    assert.strictEqual(new Set(selected.map(item => item.symbol)).size, 5);
-  }
-}
-
-{
-  const candidates = Array.from({ length: 5 }, (_, index) => ({
-    symbol: `MSG${index}`,
-    backtest: 60 + index,
-    entryLow: 1.1,
-    entryHigh: 1.2,
-    target: 1.5,
-    sl: 1.0,
-  }));
-  const message = telegram.buildCycleMessage({ previous: [{ symbol: 'BTC', status: 'pending', createdAt: 1 }], predictions: candidates });
-  assert.strictEqual(message.split('\n\n')[1].split('\n').length, 5);
-  assert.ok(message.startsWith('BTC | Pending\n\nMSG0 | 60%'));
-}
-
-assert.strictEqual(providers.INTERVAL_SEC['5m'], 300);
-{
-  const ordered = providers.cleanRows([
-    makeCandle(3000, 3, 4, 2, 3.5),
-    makeCandle(1000, 1, 2, 0.5, 1.5),
-    makeCandle(2000, 2, 3, 1, 2.5),
-    makeCandle(2000, 2, 3, 1, 2.6),
+// ---------- فیلتر ردیف‌های غیرسهامی ----------
+test('جدول طبقه‌بندی صنعت، ETF/آپشن/اوراق/سپرده را حذف و سهام/هلدینگ را نگه می‌دارد', () => {
+  const industries = new Map([
+    ['فملی', 'فلزات اساسی'],
+    ['شستا', 'شرکتهای چند رشته ای صنعتی'],
+    ['وصندوق', 'شرکتهای چند رشته ای صنعتی'],            // هلدینگ واقعی — باید بماند
+    ['آبنوس', 'صندوق سرمایه گذاری قابل معامله'],          // ETF
+    ['اختیارخ خودرو', 'اختیارخ'],                          // آپشن
+    ['سپرده بانکی', 'سپرده بانکی'],                        // سپرده
+    ['گواهی شمش طلا', 'طلا'],                              // کالا/گواهی
+    ['اراد', 'اوراق تامین مالی'],                          // اوراق
+    ['بیمه', 'بیمه وصندوق بازنشستگی به جزتامین اجتماعی'], // صنعت واقعی با کلمهٔ صندوق — باید بماند
   ]);
-  assert.deepStrictEqual(ordered.map(item => item.t), [1000, 2000, 3000]);
-  assert.strictEqual(ordered[1].c, 2.6);
-}
-{
-  const start = Date.UTC(2026, 6, 1);
-  const prediction = {
-    symbol: 'MISS', entry: 100, entryLow: 99, entryHigh: 100, target: 103, sl: 98,
-    status: 'pending', entered: true, enteredAt: start - 300000,
-    createdAt: start - 600000, expiresAt: start + 3600000, lastEvaluatedAt: start - 300000,
-  };
-  const result = evaluatePredictions([prediction], () => [makeCandle(start, 100, 101, 97, 98)], start + 300000);
-  assert.strictEqual(result.evaluated[0].status, 'miss');
-}
-{
-  const start = Date.UTC(2026, 7, 1);
-  const prediction = {
-    symbol: 'AMB', entry: 100, entryLow: 99, entryHigh: 100, target: 102, sl: 98,
-    status: 'pending', createdAt: start - 600000, expiresAt: start + 3600000,
-  };
-  const result = evaluatePredictions([prediction], () => [makeCandle(start, 100.5, 103, 99.5, 102.5)], start + 300000);
-  assert.strictEqual(result.evaluated[0].status, 'ambiguous');
-}
-console.log('تمام آزمون‌های محاسبات، رژیم بازار، سطوح، انتخاب حداقل پنج نامزد، پایش ۵ دقیقه‌ای و قالب دو‌بخشی تلگرام با موفقیت پاس شدند.');
+  const rows = [
+    { symbol: 'فملی', weightPct: 10 },
+    { symbol: 'شستا', weightPct: 2 },
+    { symbol: 'وصندوق', weightPct: 3 },
+    { symbol: 'آبنوس', weightPct: 2 },
+    { symbol: 'اختیارخ خودرو', weightPct: 1 },
+    { symbol: 'سپرده بانکی', weightPct: 1 },
+    { symbol: 'گواهی شمش طلا', weightPct: 0.5 },
+    { symbol: 'اراد', weightPct: 0.6 },
+    { symbol: 'بیمه', weightPct: 1 },
+    { symbol: '', weightPct: 5 },
+  ];
+  const out = filterStockRows(rows, { industries });
+  assert.deepStrictEqual(out.map(r => r.symbol), ['فملی', 'شستا', 'وصندوق', 'بیمه']);
+});
+
+test('بدون جدول طبقه‌بندی: نام‌های توصیفی طولانی و کلیدواژه‌دار حذف می‌شوند', () => {
+  const rows = [
+    { symbol: 'فولاد', weightPct: 5 },
+    { symbol: 'اختیارخ گواهی سپرده سکه', weightPct: 1 },
+    { symbol: 'گواهی سپرده آب گهر ای اصفهان', weightPct: 1 },
+    { symbol: 'شمش نقره', weightPct: 1 },
+  ];
+  const out = filterStockRows(rows, {});
+  assert.deepStrictEqual(out.map(r => r.symbol), ['فولاد']);
+});
+
+test('کاراکتر RTL داخل صنعت/نماد مقایسه را خراب نمی‌کند', () => {
+  assert.strictEqual(isNonStockInstrument('فولاد', '\u202Bاختیارخ\u202C'), true);
+  assert.strictEqual(isNonStockInstrument('آبنوس', 'صندوق سرمایه گذاری قابل معامله'), true);
+  assert.strictEqual(isNonStockInstrument('ونوین', 'بانکها و موسسات اعتباری'), false);
+});
+
+test('نماد ناشناخته در جدول با هیوریستیک قضاوت می‌شود', () => {
+  assert.strictEqual(isNonStockInstrument('فن\u200cافزار', ''), false);   // سهام فرابورسی کوتاه
+  assert.strictEqual(isNonStockInstrument('اختیارخ گواهی سپرده پیوسته شمش نقره SLAZC', ''), true); // طولانی
+  assert.strictEqual(isNonStockInstrument('گواهی سپرده طلا', ''), true);   // کلیدواژه
+});
+
+test('حداقل وزن رعایت می‌شود', () => {
+  const old = config.MIN_WEIGHT_PCT;
+  config.MIN_WEIGHT_PCT = 0.5;
+  const out = filterStockRows([{ symbol: 'فملی', weightPct: 0.2 }, { symbol: 'شستا', weightPct: 0.7 }], {});
+  config.MIN_WEIGHT_PCT = old;
+  assert.deepStrictEqual(out.map(r => r.symbol), ['شستا']);
+});
+
+// ---------- شمارش اشتراک ----------
+test('هر نماد با تعداد صندوق و وزن کل درست شمرده می‌شود', () => {
+  const holdings = new Map([
+    ['اهرم', [{ symbol: 'فملی', weightPct: 10 }, { symbol: 'شستا', weightPct: 2 }]],
+    ['موج', [{ symbol: 'فملی', weightPct: 5 }, { symbol: 'شپنا', weightPct: 3 }]],
+    ['شتاب', [{ symbol: 'فملی', weightPct: 3 }, { symbol: 'شستا', weightPct: 1 }]],
+  ]);
+  const overlap = buildOverlap(holdings, {});
+  assert.strictEqual(overlap.get('فملی').count, 3);
+  assert.strictEqual(overlap.get('فملی').totalWeight, 18);
+  assert.deepStrictEqual(overlap.get('فملی').funds, ['اهرم', 'موج', 'شتاب']);
+  assert.strictEqual(overlap.get('شستا').count, 2);
+  assert.strictEqual(overlap.get('شپنا').count, 1);
+});
+
+test('نماد تکراری در یک صندوق یک‌بار شمرده و فقط ردیف اولش وزن می‌گیرد', () => {
+  const holdings = new Map([
+    ['اهرم', [{ symbol: 'فملی', weightPct: 10 }, { symbol: 'فملی', weightPct: 4 }]],
+    ['موج', [{ symbol: 'فملی', weightPct: 6 }]],
+  ]);
+  const overlap = buildOverlap(holdings, {});
+  assert.strictEqual(overlap.get('فملی').count, 2);
+  assert.strictEqual(overlap.get('فملی').totalWeight, 16); // 10 (اهرم، ردیف اول) + 6 (موج)
+});
+
+test('نمادهای حذف‌دستی EXCLUDE_SYMBOLS از نتیجه کنار می‌روند', () => {
+  const holdings = new Map([
+    ['اهرم', [{ symbol: 'فملی', weightPct: 10 }, { symbol: 'وبملت', weightPct: 5 }]],
+    ['موج', [{ symbol: 'فملی', weightPct: 6 }, { symbol: 'وبملت', weightPct: 4 }]],
+  ]);
+  const overlap = buildOverlap(holdings, { excludeSymbols: ['وبملت'] });
+  assert.strictEqual(overlap.size, 1);
+  assert.ok(overlap.has('فملی'));
+});
+
+// ---------- رتبه‌بندی ----------
+test('رتبه‌بندی: تعداد نزولی، تساوی با وزن کل، برش TOP_N', () => {
+  const holdings = new Map([
+    ['اهرم', [
+      { symbol: 'فملی', weightPct: 10 },   // 3 صندوق
+      { symbol: 'وبملت', weightPct: 8 },   // 2 صندوق، وزن 14
+      { symbol: 'شستا', weightPct: 6 },    // 2 صندوق، وزن 6
+      { symbol: 'شپنا', weightPct: 1 },    // 1 صندوق
+    ]],
+    ['موج', [
+      { symbol: 'فملی', weightPct: 4 },
+      { symbol: 'وبملت', weightPct: 6 },
+      { symbol: 'شستا', weightPct: 0.5 },
+    ]],
+    ['شتاب', [
+      { symbol: 'فملی', weightPct: 2 },
+      { symbol: 'وبملت', weightPct: 3 },
+      { symbol: 'فولاد', weightPct: 2 }, // 1 صندوق
+    ]],
+  ]);
+  const top = rankOverlap(buildOverlap(holdings, {}), { topN: 3, minFunds: 2 });
+  assert.deepStrictEqual(top.map(e => e.symbol), ['وبملت', 'فملی', 'شستا']); // تساوی 3=3 با وزن 17>16
+  assert.strictEqual(top[0].count, 3);
+  assert.strictEqual(top[0].totalWeight, 17);
+  assert.strictEqual(top[1].symbol, 'فملی');
+  assert.strictEqual(top[1].totalWeight, 16);
+  assert.strictEqual(top[2].totalWeight, 6.5);
+  const onlyShared = rankOverlap(buildOverlap(holdings, {}), { topN: 10, minFunds: 2 });
+  assert.strictEqual(onlyShared.length, 3); // شپنا و فولاد تک‌صندوق حذف‌اند
+});
+
+test('MIN_FUNDS=1 تک‌صندوق‌ها را هم می‌گیرد', () => {
+  const holdings = new Map([
+    ['اهرم', [{ symbol: 'شپنا', weightPct: 1 }]],
+  ]);
+  const top = rankOverlap(buildOverlap(holdings, {}), { topN: 5, minFunds: 1 });
+  assert.strictEqual(top.length, 1);
+  assert.strictEqual(top[0].symbol, 'شپنا');
+});
+
+// ---------- قالب پیام (تمپلیت کاربر) ----------
+test('خط پیام دقیقاً مطابق تمپلیت «وبملت (5 صندوق)» است', () => {
+  assert.strictEqual(overlapLine({ symbol: 'وبملت', count: 5, totalWeight: 12.3 }), 'وبملت (5 صندوق)');
+  assert.strictEqual(overlapLine({ symbol: 'شستا', count: 4, totalWeight: 3.2 }), 'شستا (4 صندوق)');
+  assert.strictEqual(overlapLine({ symbol: 'فملی', count: 9, totalWeight: 92.44 }, { showWeight: true }), 'فملی (9 صندوق) — وزن کل 92.4٪');
+});
+
+// ---------- تاریخ گزارش شمسی ----------
+test('پارس تاریخ گزارش شمسی', () => {
+  assert.deepStrictEqual(parseReportDate('1405/08'), { year: '1405', monthIndex: 7, label: 'آبان 1405' });
+  assert.deepStrictEqual(parseReportDate('1404/1'), { year: '1404', monthIndex: 0, label: 'فروردین 1404' });
+  assert.strictEqual(parseReportDate('بدون تاریخ'), null);
+});
+
+test('خلاصهٔ تاریخ‌ها: یک ماه و چند ماه', () => {
+  assert.strictEqual(summarizeReportDates(['1405/08', '1405/08']), 'آبان 1405');
+  assert.strictEqual(summarizeReportDates(['1405/08', '1405/09']), 'آبان و آذر 1405');
+  assert.strictEqual(summarizeReportDates([]), null);
+});
+
+// ---------- تلگرام ----------
+test('parseChatIds چند آی‌دی با کاما و فاصله', () => {
+  assert.deepStrictEqual(parseChatIds('111,-222 333;444,'), ['111', '-222', '333', '444']);
+  assert.deepStrictEqual(parseChatIds(''), []);
+});
+
+console.log(`✅ همهٔ ${passed.length} تست پاس شد.`);
